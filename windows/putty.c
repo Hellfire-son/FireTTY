@@ -11,11 +11,70 @@ const unsigned cmdline_tooltype =
     TOOLTYPE_PORT_ARG |
     TOOLTYPE_NO_VERBOSE_OPTION;
 
+#ifdef FIRETTY
+/* A leading @ consumes the entire tail (including spaces) if the
+ * session exists. Match window.c without applying the &R restriction,
+ * loading any settings or touching history during this look-ahead. */
+static bool firetty_special_session(const char *p)
+{
+    while (isspace((unsigned char)*p))
+        p++;
+    if (!strncmp(p, "&R@", 3))
+        p += 2;
+    if (*p != '@')
+        return false;
+
+    ptrlen name = ptrlen_from_asciz(p + 1);
+    while (name.len && isspace(((const unsigned char *)name.ptr)[name.len-1]))
+        name.len--;
+    char *text = mkstr(name);
+    settings_r *key = open_settings_r(text);
+    sfree(text);
+    if (!key)
+        return false;
+    close_settings_r(key);
+    return true;
+}
+
+/* Count operands using PuTTY's side-effect-free pass. The two demo
+ * options belong to the GUI parser below. A normal &handle:size (also
+ * with &R) is a single word, left for the file-mapping handler. */
+static bool firetty_cleanup_option(const char *cmdline)
+{
+    CmdlineArgList *list = cmdline_arg_list_from_GetCommandLineW();
+    bool found = false;
+    for (size_t i = 0; list->args[i];) {
+        CmdlineArg *arg = list->args[i++];
+        const char *opt = cmdline_arg_to_str(arg);
+        if (!strcmp(opt, "-cleanup")) {
+            found = !firetty_special_session(cmdline);
+            break;
+        }
+        int count = cmdline_process_param(arg, list->args[i], -1, NULL);
+        int skip = count == 2 ? 1 :
+            !strcmp(opt, "-demo-config-box") ? 1 :
+            !strcmp(opt, "-demo-terminal") ? 2 : 0;
+        while (skip-- > 0 && list->args[i])
+            i++;
+    }
+    cmdline_arg_list_free(list);
+    return found;
+}
+#endif
+
 void gui_term_process_cmdline(Conf *conf, char *cmdline)
 {
     char *p;
     bool special_launchable_argument = false;
     bool demo_config_box = false;
+
+#ifdef FIRETTY
+    if (firetty_cleanup_option(cmdline)) {
+        cmdline_error("FireTTY cleanup is disabled. Saved sessions "
+                      "and SSH trust settings are shared with PuTTY.");
+        exit(1);
+    }
+#endif
 
     settings_set_default_protocol(be_default_protocol);
     /* Find the appropriate default port. */
@@ -61,6 +120,7 @@ void gui_term_process_cmdline(Conf *conf, char *cmdline)
                 arglistpos++;          /* skip next argument */
             } else if (ret == 1) {
                 continue;          /* nothing further needs doing */
+#ifndef FIRETTY
             } else if (!strcmp(p, "-cleanup")) {
                 /*
                  * `putty -cleanup'. Remove all registry
@@ -85,6 +145,7 @@ void gui_term_process_cmdline(Conf *conf, char *cmdline)
                 sfree(s1);
                 sfree(s2);
                 exit(0);
+#endif
             } else if (!strcmp(p, "-pgpfp")) {
                 pgp_fingerprints_msgbox(NULL);
                 exit(0);
@@ -179,7 +240,11 @@ const struct BackendVtable *backend_vt_from_conf(Conf *conf)
 
 const wchar_t *get_app_user_model_id(void)
 {
+#ifdef FIRETTY
+    return L"FireTTY.FireTTY";
+#else
     return L"SimonTatham.PuTTY";
+#endif
 }
 
 static void demo_terminal_screenshot(void *ctx, unsigned long now)

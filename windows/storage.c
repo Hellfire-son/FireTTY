@@ -9,6 +9,9 @@
 #include <assert.h>
 #include "putty.h"
 #include "storage.h"
+#ifdef FIRETTY
+#include "firetty/store.h"
+#endif
 
 #include <shlobj.h>
 #ifndef CSIDL_APPDATA
@@ -18,18 +21,27 @@
 #define CSIDL_LOCAL_APPDATA 0x001c
 #endif
 
+#ifdef FIRETTY
+static const char *const reg_jumplist_key = "Software\\FireTTY\\Jumplist";
+#else
 static const char *const reg_jumplist_key = PUTTY_REG_POS "\\Jumplist";
+#endif
 static const char *const reg_jumplist_value = "Recent sessions";
 static const char *const puttystr = PUTTY_REG_POS "\\Sessions";
 static const char *const host_ca_key = PUTTY_REG_POS "\\SshHostCAs";
 
+#ifndef FIRETTY
 static bool tried_shgetfolderpath = false;
 static HMODULE shell32_module = NULL;
 DECL_WINDOWS_FUNCTION(static, HRESULT, SHGetFolderPathA,
                       (HWND, int, HANDLE, DWORD, LPSTR));
+#endif
 
 struct settings_w {
     HKEY sesskey;
+#ifdef FIRETTY
+    bool failed;
+#endif
 };
 
 settings_w *open_settings_w(const char *sessionname, char **errmsg)
@@ -53,19 +65,32 @@ settings_w *open_settings_w(const char *sessionname, char **errmsg)
 
     settings_w *handle = snew(settings_w);
     handle->sesskey = sesskey;
+#ifdef FIRETTY
+    handle->failed = false;
+#endif
     return handle;
 }
 
 void write_setting_s(settings_w *handle, const char *key, const char *value)
 {
+#ifdef FIRETTY
+    if (handle && !put_reg_sz(handle->sesskey, key, value))
+        handle->failed = true;
+#else
     if (handle)
         put_reg_sz(handle->sesskey, key, value);
+#endif
 }
 
 void write_setting_i(settings_w *handle, const char *key, int value)
 {
+#ifdef FIRETTY
+    if (handle && !put_reg_dword(handle->sesskey, key, value))
+        handle->failed = true;
+#else
     if (handle)
         put_reg_dword(handle->sesskey, key, value);
+#endif
 }
 
 void close_settings_w(settings_w *handle)
@@ -76,7 +101,46 @@ void close_settings_w(settings_w *handle)
 
 struct settings_r {
     HKEY sesskey;
+#ifdef FIRETTY
+    bool *failed;              /* non-NULL only during a checked load */
+#endif
 };
+
+#ifdef FIRETTY
+/* Keep PuTTY's serialisation. The caller owns the key and has the
+ * disposition returned when the session was actually opened for writing. */
+bool ft_write_settings(HKEY key, Conf *conf)
+{
+    settings_w handle = { key, false };
+    save_open_settings(&handle, conf);
+    return !handle.failed;
+}
+
+bool ft_read_settings(HKEY key, Conf *conf)
+{
+    bool failed = false;
+    settings_r handle = { key, &failed };
+    FILETIME before, after;
+    if (RegQueryInfoKey(key, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                        NULL, NULL, NULL, &before) != ERROR_SUCCESS)
+        return false;
+    load_open_settings(&handle, conf);
+    return !failed &&
+        RegQueryInfoKey(key, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                        NULL, NULL, NULL, &after) == ERROR_SUCCESS &&
+        CompareFileTime(&before, &after) == 0;
+}
+
+/* Defaults are valid for missing values. Other failures, including a
+ * value of the wrong type, must not launch a partially loaded profile. */
+static void check_missing_setting(settings_r *handle, const char *key)
+{
+    if (handle->failed &&
+        RegQueryValueExA(handle->sesskey, key, NULL, NULL, NULL, NULL)
+        != ERROR_FILE_NOT_FOUND)
+        *handle->failed = true;
+}
+#endif
 
 settings_r *open_settings_r(const char *sessionname)
 {
@@ -93,6 +157,9 @@ settings_r *open_settings_r(const char *sessionname)
 
     settings_r *handle = snew(settings_r);
     handle->sesskey = sesskey;
+#ifdef FIRETTY
+    handle->failed = NULL;
+#endif
     return handle;
 }
 
@@ -100,16 +167,26 @@ char *read_setting_s(settings_r *handle, const char *key)
 {
     if (!handle)
         return NULL;
-    return get_reg_sz(handle->sesskey, key);
+    char *value = get_reg_sz(handle->sesskey, key);
+#ifdef FIRETTY
+    if (!value)
+        check_missing_setting(handle, key);
+#endif
+    return value;
 }
 
 int read_setting_i(settings_r *handle, const char *key, int defvalue)
 {
     DWORD val;
-    if (!handle || !get_reg_dword(handle->sesskey, key, &val))
+    if (!handle || !get_reg_dword(handle->sesskey, key, &val)) {
+#ifdef FIRETTY
+        if (handle)
+            check_missing_setting(handle, key);
+#endif
         return defvalue;
-    else
+    } else {
         return val;
+    }
 }
 
 FontSpec *read_setting_fontspec(settings_r *handle, const char *name)
@@ -527,6 +604,24 @@ char *host_ca_delete(const char *name)
  * Open (or delete) the random seed file.
  */
 enum { DEL, OPEN_R, OPEN_W };
+#ifdef FIRETTY
+/* Keep the seed local. Never consult PuTTY's RandSeedFile or fall back
+ * to one of the locations used by another application. */
+static HANDLE access_random_seed(int action)
+{
+    wchar_t path[MAX_PATH + 1];
+    if ((action != OPEN_R && action != OPEN_W) ||
+        SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL,
+                         SHGFP_TYPE_CURRENT, path) != S_OK ||
+        !path[0] || wcslen(path) + lenof(L"\\FireTTY.RND") > lenof(path))
+        return INVALID_HANDLE_VALUE;
+    wcscat(path, L"\\FireTTY.RND");
+    return CreateFileW(path, action == OPEN_W ? GENERIC_WRITE : GENERIC_READ,
+                       action == OPEN_W ? 0 : FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, action == OPEN_W ? CREATE_ALWAYS : OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+}
+#else
 static bool try_random_seed(char const *path, int action, HANDLE *ret)
 {
     if (action == DEL) {
@@ -662,6 +757,8 @@ static HANDLE access_random_seed(int action)
     return INVALID_HANDLE_VALUE;
 }
 
+#endif
+
 void read_random_seed(noise_consumer_t consumer)
 {
     HANDLE seedf = access_random_seed(OPEN_R);
@@ -792,6 +889,7 @@ char *get_jumplist_registry_entries (void)
     return list_value;
 }
 
+#ifndef FIRETTY
 /*
  * Recursively delete a registry key and everything under it.
  */
@@ -866,3 +964,4 @@ void cleanup_all(void)
      * Now we're done.
      */
 }
+#endif

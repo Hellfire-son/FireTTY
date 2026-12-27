@@ -502,6 +502,12 @@ static void update_jumplist_from_registry(void)
                                     COMPTR(ICustomDestinationList, &pCDL))))
         goto cleanup;
 
+#ifdef FIRETTY
+    /* Never fall back to another application's list. */
+    if (FAILED(pCDL->lpVtbl->SetAppID(pCDL, get_app_user_model_id())))
+        goto cleanup;
+#endif
+
     /*
      * Call its BeginList method to start compiling a list. This gives
      * us back 'num_items' (a hint derived from systemwide
@@ -677,7 +683,11 @@ void clear_jumplist(void)
 
     if (CoCreateInstance(&CLSID_DestinationList, NULL, CLSCTX_INPROC_SERVER,
                          COMPTR(ICustomDestinationList, &pCDL)) == S_OK) {
+#ifdef FIRETTY
+        pCDL->lpVtbl->DeleteList(pCDL, get_app_user_model_id());
+#else
         pCDL->lpVtbl->DeleteList(pCDL, NULL);
+#endif
         pCDL->lpVtbl->Release(pCDL);
     }
 

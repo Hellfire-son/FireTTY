@@ -611,6 +611,7 @@ void winctrl_cleanup(struct winctrls *);
 void winctrl_add(struct winctrls *, struct winctrl *);
 void winctrl_remove(struct winctrls *, struct winctrl *);
 struct winctrl *winctrl_findbyctrl(struct winctrls *, dlgcontrol *);
+void winctrl_set_focus(dlgcontrol *ctrl, struct dlgparam *dp, bool has_focus);
 struct winctrl *winctrl_findbyid(struct winctrls *, int);
 struct winctrl *winctrl_findbyindex(struct winctrls *, int);
 void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,

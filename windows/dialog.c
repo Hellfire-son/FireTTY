@@ -16,6 +16,11 @@
 #include "storage.h"
 #include "dialog.h"
 #include "licence.h"
+#ifdef FIRETTY
+#include "firetty-product.h"
+#include "firetty/panel.h"
+#include "firetty/tree.h"
+#endif
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -36,6 +41,13 @@ typedef struct PortableDialogStuff {
 
     /* The 'controlbox' that was returned from the portable setup function */
     struct controlbox *ctrlbox;
+
+    /* Only set for FireTTY's initial configuration dialog. */
+    dlgcontrol *expandable_sessions;
+#ifdef FIRETTY
+    FireTree *sessions;
+    HWND session_tree;
+#endif
 
     /* The dlgparam that's passed to all the runtime dlg_* functions.
      * Declared as an array of 1 so it's convenient to pass it as a pointer. */
@@ -414,10 +426,19 @@ static INT_PTR CALLBACK AboutProc(HWND hwnd, UINT msg,
         SetWindowText(hwnd, str);
         sfree(str);
         char *buildinfo_text = buildinfo("\r\n");
+#ifdef FIRETTY
+        char *text = dupprintf(
+            "%s v" FIRETTY_VERSION "\r\nBased on PuTTY 0.85\r\n"
+            "Local build with changes to the revision below\r\n\r\n"
+            "%s\r\n\r\nPuTTY copyright " SHORT_COPYRIGHT_DETAILS ".",
+            appname, buildinfo_text);
+        SetDlgItemText(hwnd, IDA_WEB, "PuTTY &Website");
+#else
         char *text = dupprintf(
             "%s\r\n\r\n%s\r\n\r\n%s\r\n\r\n%s",
             appname, ver, buildinfo_text,
             "\251 " SHORT_COPYRIGHT_DETAILS ". All rights reserved.");
+#endif
         sfree(buildinfo_text);
         SetDlgItemText(hwnd, IDA_TEXT, text);
         MakeDlgItemBorderless(hwnd, IDA_TEXT);
@@ -504,11 +525,83 @@ static HTREEITEM treeview_insert(struct treeview_faff *faff,
 
 Filename *dialog_box_demo_screenshot_filename = NULL;
 
+/* Return the extra height in dialog units. Account for the whole frame,
+ * including the title bar, when fitting the window to the work area. */
+static int expand_config_window(HWND hwnd)
+{
+#ifdef _WIN64
+    RECT window;
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    if (GetWindowRect(hwnd, &window) &&
+        GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                       &mi)) {
+        RECT work = mi.rcWork;
+        int width = window.right - window.left;
+        int available = work.bottom - work.top;
+
+        for (int extra = 68; extra >= 0; extra--) {
+            RECT delta = { 0, 0, 0, extra };
+            if (!MapDialogRect(hwnd, &delta))
+                break;
+            int height = window.bottom - window.top + delta.bottom;
+            if (height > available && extra > 0)
+                continue;
+
+            /* Keep the top left accessible even if the original dialog
+             * is already too big for this monitor. */
+            int x = work.left + max(0, (work.right - work.left - width) / 2);
+            int y = work.top + max(0, (available - height) / 2);
+            if (SetWindowPos(hwnd, NULL, x, y, width, height,
+                             SWP_NOZORDER | SWP_NOACTIVATE))
+                return extra;
+            break;
+        }
+    }
+#endif
+    centre_window(hwnd);
+    return 0;
+}
+
 /* ctrltrees indices for the main dialog box */
 enum {
     TREE_PANEL, /* things we swap out every time treeview selects a new pane */
     TREE_BASE, /* fixed things at the bottom like OK and Cancel buttons */
 };
+
+#ifdef FIRETTY
+static HWND panel_item(PortableDialogStuff *pds, dlgcontrol *ctrl)
+{
+    struct winctrl *c = winctrl_findbyctrl(&pds->ctrltrees[TREE_PANEL], ctrl);
+    if (!c)
+        c = winctrl_findbyctrl(&pds->ctrltrees[TREE_BASE], ctrl);
+    return c ? GetDlgItem(pds->dp->hwnd, c->base_id + c->num_ids - 1) : NULL;
+}
+
+static void attach_sessions(PortableDialogStuff *pds)
+{
+    if (!pds->sessions)
+        return;
+    FirePanel *panel = firetty_panel(pds->expandable_sessions);
+    HWND tree = panel_item(pds, panel->list);
+    if (tree) {
+        firetree_attach(pds->sessions, tree, panel_item(pds, panel->name),
+                        panel_item(pds, panel->load), panel_item(pds, panel->save),
+                        panel_item(pds, panel->del), panel_item(pds, panel->add),
+                        panel_item(pds, panel->remove),
+                        panel_item(pds, panel->open));
+        pds->session_tree = tree;
+    }
+}
+
+static void detach_sessions(PortableDialogStuff *pds)
+{
+    if (pds->session_tree) {
+        pds->session_tree = NULL;
+        firetree_detach(pds->sessions);
+    }
+}
+#endif
 
 /*
  * This function is the configuration box.
@@ -523,16 +616,47 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
     HWND treeview;
     struct treeview_faff tvfaff;
 
+#ifdef FIRETTY
+    if (msg == WM_DESTROY)
+        detach_sessions(pds);
+    if (pds->initialised && pds->session_tree) {
+        INT_PTR result = 0;
+        if (msg == WM_NOTIFY) {
+            NMHDR *nm = (NMHDR *)lParam;
+            if (nm->hwndFrom == pds->session_tree &&
+                (nm->code == NM_SETFOCUS || nm->code == NM_KILLFOCUS))
+                winctrl_set_focus(pds->expandable_sessions, pds->dp,
+                                  nm->code == NM_SETFOCUS);
+        }
+        if (firetree_message(pds->sessions, hwnd, msg, wParam, lParam,
+                             &result)) {
+            if (pds->dp->ended && GetCapture() != hwnd)
+                ShinyEndDialog(hwnd, pds->dp->endresult ? 1 : 0);
+            return result;
+        }
+    }
+#endif
+
     switch (msg) {
-      case WM_INITDIALOG:
+      case WM_INITDIALOG: {
         pds_initdialog_start(pds, hwnd);
 
-        pds_create_controls(pds, TREE_BASE, IDCX_STDBASE, 3, 3, 235, "");
+        int extra = 0;
+        if (pds->expandable_sessions) {
+            extra = expand_config_window(hwnd);
+            /* Adjust the description once, before any panels are created.
+             * LISTINCREMENT in controls.c is 8 DLU per additional row.
+             * Any remainder stays above the bottom buttons. */
+            pds->expandable_sessions->listbox.height += extra / 8;
+        }
+        pds_create_controls(pds, TREE_BASE, IDCX_STDBASE,
+                            3, 3, 235 + extra, "");
 
         SendMessage(hwnd, WM_SETICON, (WPARAM) ICON_BIG,
                     (LPARAM) LoadIcon(hinst, MAKEINTRESOURCE(IDI_CFGICON)));
 
-        centre_window(hwnd);
+        if (!pds->expandable_sessions)
+            centre_window(hwnd);
 
         /*
          * Create the tree view.
@@ -559,7 +683,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             r.left = 3;
             r.right = r.left + 95;
             r.top = 13;
-            r.bottom = r.top + 219;
+            r.bottom = r.top + 219 + extra;
             MapDialogRect(hwnd, &r);
             treeview = CreateWindowEx(WS_EX_CLIENTEDGE, WC_TREEVIEW, "",
                                       WS_CHILD | WS_VISIBLE |
@@ -637,6 +761,9 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             assert(firstpath);   /* config.c must have given us _something_ */
             pds_create_controls(pds, TREE_PANEL, IDCX_PANELBASE,
                                 100, 3, 13, firstpath);
+#ifdef FIRETTY
+            attach_sessions(pds);
+#endif
             dlg_refresh(NULL, pds->dp);    /* and set up control values */
         }
 
@@ -645,6 +772,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
 
         pds_initdialog_finish(pds);
         return 0;
+      }
 
       case WM_TIMER:
         if (dialog_box_demo_screenshot_filename &&
@@ -681,6 +809,9 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             i = TreeView_GetSelection(((LPNMHDR) lParam)->hwndFrom);
 
             SendMessage (hwnd, WM_SETREDRAW, false, 0);
+#ifdef FIRETTY
+            detach_sessions(pds);
+#endif
 
             item.hItem = i;
             item.pszText = buffer;
@@ -708,6 +839,9 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             }
             pds_create_controls(pds, TREE_PANEL, IDCX_PANELBASE,
                                 100, 3, 13, (char *)item.lParam);
+#ifdef FIRETTY
+            attach_sessions(pds);
+#endif
 
             dlg_refresh(NULL, pds->dp);    /* set up control values */
 
@@ -761,6 +895,21 @@ bool do_config(Conf *conf)
     setup_config_box(pds->ctrlbox, false, 0, 0);
     win_setup_config_box(pds->ctrlbox, &pds->dp->hwnd, has_help(), false, 0);
 
+    if (!strcmp(appname, "FireTTY")) {
+        struct controlset *s = ctrl_getset(
+            pds->ctrlbox, "Session", "savedsessions", NULL);
+        for (int i = 0; i < s->ncontrols; i++) {
+            dlgcontrol *c = s->ctrls[i];
+            if (c->type == CTRL_LISTBOX && c->listbox.height > 0) {
+                pds->expandable_sessions = c;
+#ifdef FIRETTY
+                pds->sessions = firetree_new(conf, pds->dp);
+#endif
+                break;
+            }
+        }
+    }
+
     pds->dp->wintitle = dupprintf("%s Configuration", appname);
     pds->dp->data = conf;
 
@@ -771,6 +920,10 @@ bool do_config(Conf *conf)
     ret = ShinyDialogBox(hinst, MAKEINTRESOURCE(IDD_MAINBOX), "PuTTYConfigBox",
                          NULL, GenericMainDlgProc, pds);
 
+#ifdef FIRETTY
+    if (pds->sessions)
+        firetree_free(pds->sessions);
+#endif
     pds_free(pds);
 
     return ret;

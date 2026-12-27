@@ -79,7 +79,11 @@ END
 /* Accelerators used: c */
 IDD_HK_MOREINFO DIALOG DISCARDABLE 140, 40, 400, 300
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+#ifdef FIRETTY
+CAPTION "FireTTY: information about the server's host key"
+#else
 CAPTION "PuTTY: information about the server's host key"
+#endif
 FONT 8, "MS Shell Dlg"
 CLASS "PuTTYHostKeyMoreInfo"
 BEGIN
@@ -89,10 +93,16 @@ END
 /* Accelerators used: aco */
 IDD_CA_CONFIG DIALOG DISCARDABLE 0, 0, 350, 260
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+#ifdef FIRETTY
+CAPTION "FireTTY trusted host certification authorities"
+#else
 CAPTION "PuTTY trusted host certification authorities"
+#endif
 FONT 8, "MS Shell Dlg"
 CLASS "PuTTYConfigBox"
 BEGIN
 END
 
+#ifndef FIRETTY
 #include "version.rc2"
+#endif

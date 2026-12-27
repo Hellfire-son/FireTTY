@@ -1,0 +1,3 @@
+/* Generated for the FireTTY dialog and resource compilers only. */
+#define FIRETTY_VERSION "@FIRETTY_VERSION@"
+#define FIRETTY_VERSION_RC @FIRETTY_VERSION_RC@

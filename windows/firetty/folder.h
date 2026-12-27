@@ -1,0 +1,2 @@
+#define IDD_NEW_FOLDER 120
+#define IDC_FOLDER_NAME 1200

@@ -1,0 +1,47 @@
+/* Resources private to FireTTY. Keep the two icon roles distinct. */
+#include "rcstuff.h"
+#include "putty-rc.h"
+#include "firetty-product.h"
+#include "licence.h"
+
+IDI_MAINICON ICON "firetty/icons/firetty.ico"
+IDI_CFGICON ICON "firetty/icons/firettycfg.ico"
+
+#include "help.rc2"
+#include "putty-common.rc2"
+
+#ifndef NO_MANIFESTS
+1 RT_MANIFEST "firetty.mft"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION FIRETTY_VERSION_RC
+PRODUCTVERSION FIRETTY_VERSION_RC
+FILEFLAGSMASK VS_FF_DEBUG | VS_FF_PRIVATEBUILD
+FILEFLAGS VS_FF_PRIVATEBUILD
+#ifdef DEBUG
+          | VS_FF_DEBUG
+#endif
+FILEOS VOS__WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080904B0"
+        BEGIN
+            VALUE "ProductName", "FireTTY"
+            VALUE "FileDescription", "FireTTY SSH and Telnet client"
+            VALUE "InternalName", "FireTTY"
+            VALUE "OriginalFilename", "firetty.exe"
+            VALUE "FileVersion", FIRETTY_VERSION
+            VALUE "ProductVersion", FIRETTY_VERSION
+            VALUE "LegalCopyright", "PuTTY copyright " SHORT_COPYRIGHT_DETAILS "."
+            VALUE "PrivateBuild", "Local FireTTY build"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x809, 1200
+    END
+END

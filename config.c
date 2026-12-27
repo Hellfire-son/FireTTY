@@ -10,6 +10,10 @@
 #include "dialog.h"
 #include "storage.h"
 #include "tree234.h"
+#ifdef FIRETTY
+#include "firetty/panel.h"
+#include "firetty/store.h"
+#endif
 
 #define PRINTER_DISABLED_STRING "None (printing disabled)"
 
@@ -780,6 +784,9 @@ static void sshbug_handler_manual_only(dlgcontrol *ctrl, dlgparam *dlg,
 }
 
 struct sessionsaver_data {
+#ifdef FIRETTY
+    FirePanel panel;
+#endif
     dlgcontrol *editbox, *listbox, *loadbutton, *savebutton, *delbutton;
     dlgcontrol *okbutton, *cancelbutton;
     struct sesslist sesslist;
@@ -830,6 +837,20 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
     struct sessionsaver_data *ssd =
         (struct sessionsaver_data *)ctrl->context.p;
 
+#ifdef FIRETTY
+    if (!ssd->midsession && ctrl != ssd->cancelbutton) {
+        /* The tree owns its edit box, selection and actions. Its handler
+         * also deals with Open's fallback to a focused saved session. */
+        if (ctrl == ssd->okbutton && event == EVENT_ACTION) {
+            if (conf_launchable(conf))
+                dlg_end(dlg, 1);
+            else
+                dlg_beep(dlg);
+        }
+        return;
+    }
+#endif
+
     if (event == EVENT_REFRESH) {
         if (ctrl == ssd->editbox) {
             dlg_editbox_set(ctrl, dlg, ssd->savedsession);
@@ -879,6 +900,18 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                 dlg_end(dlg, 1);       /* it's all over, and succeeded */
             }
         } else if (ctrl == ssd->savebutton) {
+#ifdef FIRETTY
+            /* Change Settings retains the flat list. Check the original
+             * Unicode edit text before writing to an ANSI session key. */
+            char *typed = firetty_edit_name(dlg, ssd->editbox);
+            if (!typed) {
+                dlg_error_msg(dlg, "Cannot represent this session name "
+                              "in the current Windows code page.");
+                return;
+            }
+            sfree(ssd->savedsession);
+            ssd->savedsession = typed;
+#endif
             bool isdef = !strcmp(ssd->savedsession, "Default Settings");
             if (!ssd->savedsession[0]) {
                 int i = dlg_listbox_index(ssd->listbox, dlg);
@@ -892,11 +925,18 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                                            ssd->sesslist.sessions[i]);
             }
             {
+#ifdef FIRETTY
+                const char *errmsg = ft_session_save(
+                    ssd->savedsession, conf, "");
+                if (errmsg)
+                    dlg_error_msg(dlg, errmsg);
+#else
                 char *errmsg = save_settings(ssd->savedsession, conf);
                 if (errmsg) {
                     dlg_error_msg(dlg, errmsg);
                     sfree(errmsg);
                 }
+#endif
             }
             get_sesslist(&ssd->sesslist, false);
             get_sesslist(&ssd->sesslist, true);
@@ -959,6 +999,16 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
         }
     }
 }
+
+#ifdef FIRETTY
+FirePanel *firetty_panel(dlgcontrol *ctrl)
+{
+    if (ctrl->handler != sessionsaver_handler)
+        return NULL;
+    struct sessionsaver_data *ssd = ctrl->context.p;
+    return &ssd->panel;
+}
+#endif
 
 struct charclass_data {
     dlgcontrol *listbox, *editbox, *button;
@@ -1905,7 +1955,10 @@ void setup_config_box(struct controlbox *b, bool midsession,
                     midsession ? "Save the current session settings" :
                     "Load, save or delete a stored session");
     ctrl_columns(s, 2, 75, 25);
-    get_sesslist(&ssd->sesslist, true);
+#ifdef FIRETTY
+    if (midsession) /* The tree keeps its own current session snapshot. */
+#endif
+        get_sesslist(&ssd->sesslist, true);
     ssd->editbox = ctrl_editbox(s, "Saved Sessions", 'e', 100,
                                 HELPCTX(session_saved),
                                 sessionsaver_handler, P(ssd), P(NULL));
@@ -1941,10 +1994,29 @@ void setup_config_box(struct controlbox *b, bool midsession,
                                          HELPCTX(session_saved),
                                          sessionsaver_handler, P(ssd));
         ssd->delbutton->column = 1;
+#ifdef FIRETTY
+        ssd->panel.add = ctrl_pushbutton(
+            s, "New Folder", NO_SHORTCUT, HELPCTX(no_help),
+            sessionsaver_handler, P(ssd));
+        ssd->panel.remove = ctrl_pushbutton(
+            s, "Del Folder", NO_SHORTCUT, HELPCTX(no_help),
+            sessionsaver_handler, P(ssd));
+        ssd->panel.add->column = ssd->panel.remove->column = 1;
+#endif
     } else {
         /* Disable the Delete button mid-session too, for UI consistency. */
         ssd->delbutton = NULL;
     }
+#ifdef FIRETTY
+    ssd->panel.name = ssd->editbox;
+    if (!midsession) {
+        ssd->panel.list = ssd->listbox;
+        ssd->panel.load = ssd->loadbutton;
+        ssd->panel.save = ssd->savebutton;
+        ssd->panel.del = ssd->delbutton;
+        ssd->panel.open = ssd->okbutton;
+    }
+#endif
     ctrl_columns(s, 1, 100);
 
     s = ctrl_getset(b, "Session", "otheropts", NULL);

@@ -99,20 +99,51 @@ add_dependencies(psftp generated_licence_h)
 
 add_sources_from_current_dir(psocks nohelp.c)
 
-add_executable(putty
-  window.c
-  putty.c
-  help.c
-  ${CMAKE_SOURCE_DIR}/stubs/no-console.c
-  putty.rc)
-be_list(putty PuTTY SSH SERIAL OTHERBACKENDS)
-add_dependencies(putty generated_licence_h)
-target_link_libraries(putty
-  guiterminal guimisc eventloop sshclient otherbackends settings network crypto
-  utils
-  ${platform_libraries})
-set_target_properties(putty PROPERTIES WIN32_EXECUTABLE ON)
+function(add_putty_gui target name resource)
+  add_executable(${target}
+    window.c
+    putty.c
+    help.c
+    ${CMAKE_SOURCE_DIR}/stubs/no-console.c
+    ${resource})
+  be_list(${target} ${name} SSH SERIAL OTHERBACKENDS)
+  add_dependencies(${target} generated_licence_h)
+  target_link_libraries(${target}
+    guiterminal guimisc eventloop sshclient otherbackends settings network crypto
+    utils
+    ${platform_libraries})
+  set_target_properties(${target} PROPERTIES WIN32_EXECUTABLE ON)
+endfunction()
+
+add_putty_gui(putty PuTTY putty.rc)
 installed_program(putty)
+
+if(WIN32)
+  check_c_source_compiles("
+    #if (!defined(_M_X64) && !defined(__x86_64__)) || defined(_M_ARM64EC)
+    #error Not an x64 target
+    #endif
+    int main(void) { return 0; }" FIRETTY_X64)
+  if(FIRETTY_X64)
+    # Keep the product version independent of PuTTY's protocol version.
+    set(FIRETTY_VERSION "0.1.0")
+    string(REPLACE "." "," FIRETTY_VERSION_RC "${FIRETTY_VERSION}.0")
+    configure_file(firetty/product.h.in
+                   ${GENERATED_SOURCES_DIR}/firetty-product.h @ONLY)
+    configure_file(firetty/firetty.mft.in
+                   ${GENERATED_SOURCES_DIR}/firetty.mft @ONLY)
+    add_putty_gui(firetty FireTTY firetty/firetty.rc)
+    # Compile the integration points for this executable only. The stock
+    # objects in the static libraries remain available to every other tool.
+    target_compile_definitions(firetty PRIVATE FIRETTY)
+    target_sources(firetty PRIVATE
+      ${CMAKE_SOURCE_DIR}/config.c
+      dialog.c controls.c storage.c jump-list.c
+      firetty/tree.c firetty/store.c firetty/folder.rc
+      firetty/profile.c firetty/winscp.c)
+    target_link_libraries(firetty wintrust crypt32 version)
+  endif()
+endif()
 
 add_executable(puttytel
   window.c

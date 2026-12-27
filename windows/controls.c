@@ -19,6 +19,10 @@
 #include "putty.h"
 #include "misc.h"
 #include "dialog.h"
+#ifdef FIRETTY
+#include "firetty/panel.h"
+#include "firetty/store.h"
+#endif
 
 #include <commctrl.h>
 
@@ -795,6 +799,29 @@ void listbox(struct ctlpos *cp, const char *stext,
           WS_EX_CLIENTEDGE, "", lid);
 }
 
+#ifdef FIRETTY
+/* Use the normal column geometry, but create these two controls with
+ * Unicode window procedures. In particular, keep the exact typed name
+ * until it can be checked for lossless conversion to the session key. */
+static void session_control(struct ctlpos *cp, const wchar_t *cls,
+                            DWORD style, int id, int height)
+{
+    RECT r = { cp->xoff + GAPBETWEEN, cp->ypos, cp->width, height };
+    MapDialogRect(cp->hwnd, &r);
+    HWND w = CreateWindowExW(
+        WS_EX_CLIENTEDGE, cls, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+        r.left, r.top, r.right, r.bottom, cp->hwnd,
+        (HMENU)(ULONG_PTR)id, hinst, NULL);
+    SendMessage(w, WM_SETFONT, cp->font, MAKELPARAM(true, 0));
+    cp->ypos += height + GAPBETWEEN;
+}
+
+static int session_height(const FirePanel *panel)
+{
+    return LISTHEIGHT + (panel->list->listbox.height - 1) * LISTINCREMENT;
+}
+#endif
+
 /*
  * A tab-control substitute when a real tab control is unavailable.
  */
@@ -1514,6 +1541,9 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
          * overridden occasionally. */
         align_id_relative = -1;
 
+#ifdef FIRETTY
+        FirePanel *panel = firetty_panel(ctrl);
+#endif
         /*
          * Now we're ready to actually create the control, by
          * switching on its type.
@@ -1542,6 +1572,18 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
             escaped = shortcut_escape(ctrl->label,
                                       ctrl->editbox.shortcut);
             shortcuts[nshortcuts++] = ctrl->editbox.shortcut;
+#ifdef FIRETTY
+            if (panel && ctrl == panel->name) {
+                RECT label = { GAPBETWEEN, pos.ypos, pos.width, STATICHEIGHT };
+                doctl(&pos, label, "STATIC", WS_CHILD | WS_VISIBLE,
+                      0, escaped, base_id);
+                pos.ypos += STATICHEIGHT + GAPWITHIN;
+                session_control(&pos, L"EDIT", ES_AUTOHSCROLL,
+                                base_id + 1, EDITHEIGHT);
+                sfree(escaped);
+                break;
+            }
+#endif
             if (ctrl->editbox.percentwidth == 100) {
                 if (ctrl->editbox.has_list)
                     combobox(&pos, escaped,
@@ -1605,6 +1647,14 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
             sfree(escaped);
             break;
           case CTRL_BUTTON:
+#ifdef FIRETTY
+            if (panel && ctrl == panel->load) {
+                /* On a very short work area the column can start beside
+                 * the name field, up to 23 DLU above the tree. */
+                int needed = 5 * PUSHBTNHEIGHT + 4 * GAPBETWEEN;
+                pos.ypos -= max(0, needed - session_height(panel));
+            }
+#endif
             escaped = shortcut_escape(ctrl->label,
                                       ctrl->button.shortcut);
             shortcuts[nshortcuts++] = ctrl->button.shortcut;
@@ -1616,6 +1666,20 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
             break;
           case CTRL_LISTBOX:
             num_ids = 2;
+#ifdef FIRETTY
+            if (panel && ctrl == panel->list) {
+                /* The tree has taller rows than the old list. Use part
+                 * of the trailing gap inside the group for the last row,
+                 * without moving the group border or anything below it. */
+                session_control(&pos, WC_TREEVIEWW,
+                                TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT |
+                                TVS_SHOWSELALWAYS | TVS_DISABLEDRAGDROP,
+                                base_id + 1, session_height(panel) +
+                                GAPBETWEEN - GAPWITHIN);
+                pos.ypos -= GAPBETWEEN - GAPWITHIN;
+                break;
+            }
+#endif
             escaped = shortcut_escape(ctrl->label,
                                       ctrl->listbox.shortcut);
             shortcuts[nshortcuts++] = ctrl->listbox.shortcut;
@@ -1781,8 +1845,7 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
         endbox(cp);
 }
 
-static void winctrl_set_focus(dlgcontrol *ctrl, struct dlgparam *dp,
-                              bool has_focus)
+void winctrl_set_focus(dlgcontrol *ctrl, struct dlgparam *dp, bool has_focus)
 {
     if (has_focus) {
         if (dp->focused)
@@ -2223,6 +2286,17 @@ char *dlg_editbox_get_utf8(dlgcontrol *ctrl, dlgparam *dp)
     sfree(wtext);
     return text;
 }
+
+#ifdef FIRETTY
+char *firetty_edit_name(dlgparam *dp, dlgcontrol *ctrl)
+{
+    struct winctrl *c = dlg_findbyctrl(dp, ctrl);
+    wchar_t *wide = GetDlgItemTextW_alloc(dp->hwnd, c->base_id + 1);
+    char *name = ft_session_name(wide);
+    sfree(wide);
+    return name;
+}
+#endif
 
 void dlg_editbox_select_range(dlgcontrol *ctrl, dlgparam *dp,
                               size_t start, size_t len)
