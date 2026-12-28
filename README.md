@@ -12,6 +12,11 @@
 
 [Download firetty.exe](https://github.com/Hellfire-son/FireTTY/releases/download/v0.1.0/firetty.exe)
 or [get the ZIP with instructions and licence](https://github.com/Hellfire-son/FireTTY/releases/download/v0.1.0/FireTTY-v0.1.0-windows-x64.zip).
+
+![FireTTY Configuration with saved SSH sessions grouped by environment and region](docs/images/firetty-v0.1.0.png)
+
+*The sessions and hostnames shown here are fictional.*
+
 Extract the ZIP if you chose it, then double-click `firetty.exe`.
 No installer is needed. The executable uses the Windows Universal CRT and the
 Microsoft Visual C++ x64 runtime (`VCRUNTIME140.dll`).

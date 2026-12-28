@@ -13,6 +13,11 @@
 
 [Скачайте firetty.exe](https://github.com/Hellfire-son/FireTTY/releases/download/v0.1.0/firetty.exe)
 или [ZIP с инструкцией и лицензией](https://github.com/Hellfire-son/FireTTY/releases/download/v0.1.0/FireTTY-v0.1.0-windows-x64.zip).
+
+![Окно FireTTY с сохранёнными SSH-сессиями по окружениям и регионам](docs/images/firetty-v0.1.0.png)
+
+*Сессии и адреса в примере вымышлены.*
+
 Если выбрали ZIP, распакуйте его. Запустите `firetty.exe` двойным щелчком.
 Установка FireTTY не требуется. Для работы нужны Windows Universal CRT
 и среда выполнения Microsoft Visual C++ x64 (`VCRUNTIME140.dll`).
