@@ -1,36 +1,90 @@
-# FireTTY v0.1.0
+# FireTTY v0.2.0
 
 [Русский](README.ru.md) · Windows x64 · Independent fork of [PuTTY](https://www.chiark.greenend.org.uk/~sgtatham/putty/) 0.85
 
+[Download firetty.exe](https://github.com/Hellfire-son/FireTTY/releases/download/v0.2.0/firetty.exe) · [ZIP with instructions and licence](https://github.com/Hellfire-son/FireTTY/releases/download/v0.2.0/FireTTY-v0.2.0-windows-x64.zip) · [SHA256SUMS.txt](https://github.com/Hellfire-son/FireTTY/releases/download/v0.2.0/SHA256SUMS.txt)
+
 > **FireTTY and PuTTY share data under the same Windows account.**
 > Both use the same saved sessions, **Default Settings**, accepted host keys and
-> trusted host certificate authorities. No import is needed. Saving or deleting
-> a session affects both programs. Names are unique across all folders.
-> **Save** under an existing name replaces the settings and keeps the folder.
+> trusted host certificate authorities. Saving or deleting a session affects
+> both clients. FireTTY stores its folder tree separately. No import is needed.
 
-## Download and run
+## Open three brokers in one window
 
-[Download firetty.exe](https://github.com/Hellfire-son/FireTTY/releases/download/v0.1.0/firetty.exe)
-or [get the ZIP with instructions and licence](https://github.com/Hellfire-son/FireTTY/releases/download/v0.1.0/FireTTY-v0.1.0-windows-x64.zip).
+1. Start `firetty.exe`. In **Configuration**, double-click your first saved
+   session, for example `kafka-broker-01`.
+2. Click **+** to open **Configuration** in the same window. Double-click
+   `kafka-broker-02`. Repeat for `kafka-broker-03`.
+3. Click the second tab. The blue line marks your selection. To paste a
+   command into that session, right-click inside the terminal if the profile
+   uses **Window → Selection → Compromise (Middle extends, Right pastes)**.
 
-![FireTTY Configuration with saved SSH sessions grouped by environment and region](docs/images/firetty-v0.1.0.png)
+![FireTTY showing three terminal tabs with kafka-broker-02 selected](docs/images/firetty-v0.2.0-tabs.png)
 
-*The sessions and hostnames shown here are fictional.*
+*The second broker is active. The other two sessions keep running in the background.
+All session names, hosts and output in these examples are fictional.*
 
-Extract the ZIP if you chose it, then double-click `firetty.exe`.
-No installer is needed. The executable uses the Windows Universal CRT and the
-Microsoft Visual C++ x64 runtime (`VCRUNTIME140.dll`).
+FireTTY uses one process per window. Each tab has its own output, scrollback,
+selection and **Event Log**. Input goes to the selected terminal. FireTTY
+preserves the usual PuTTY keyboard shortcuts and does not broadcast commands.
+**New Session** and **Duplicate Session** open separate windows.
 
-The [v0.1.0 release](https://github.com/Hellfire-son/FireTTY/releases/tag/v0.1.0)
-is unsigned. Before running it, check the file in PowerShell and compare its hash
-with [SHA256SUMS.txt](https://github.com/Hellfire-son/FireTTY/releases/download/v0.1.0/SHA256SUMS.txt).
+## Read the tab strip
+
+Tabs show saved session names without added numbers. A direct connection
+shows its destination address. Tabs have a fixed width. Hover over a name
+ending in an ellipsis to see it in full. Use the scroll arrows when the tabs
+no longer fit. The **+** button follows the last tab or the arrows.
+
+| Dot | Connection state |
+|---|---|
+| Grey | FireTTY is waiting to confirm the connection, for example during login or reconnection. |
+| Green | FireTTY has confirmed the connection. The remote application may still be starting. |
+| Red | The connection ended or failed and the tab remains open. |
+
+Click **×** on a tab to close that session. With warnings enabled, the
+confirmation shows the session name or, when closing a window with multiple
+tabs, the number of sessions. **Cancel** has focus by default.
+
+When a connection ends, **Session → Close window on exit** controls that tab.
+**Always** closes it even on error, **Never** keeps it open, and **Only on clean exit** closes it after a normal exit. Select a disconnected tab and choose
+**Restart Session** from the window menu to reconnect in place. Closing the
+last tab closes the window.
+
+## Run or update
+
+The [v0.2.0 release](https://github.com/Hellfire-son/FireTTY/releases/tag/v0.2.0)
+is unsigned. Before running it, compare the SHA-256 hash of your download
+with the matching line in [SHA256SUMS.txt](https://github.com/Hellfire-son/FireTTY/releases/download/v0.2.0/SHA256SUMS.txt).
+The PowerShell example checks the EXE. For the ZIP, use the archive name with
+`Get-FileHash` and check the EXE signature after extraction.
 
 ```powershell
 Get-FileHash .\firetty.exe -Algorithm SHA256
 Get-AuthenticodeSignature .\firetty.exe
 ```
 
+If you downloaded the ZIP, extract it after verification. To update from
+v0.1.0, finish your sessions, close FireTTY and replace the old
+`firetty.exe` with the new one. Saved profiles and defaults stay in place.
+
+Double-click `firetty.exe` to start. No installer is needed. The executable
+uses the Windows Universal CRT and the Microsoft Visual C++ x64 runtime
+(`VCRUNTIME140.dll`).
+
 ## Organize saved sessions
+
+![FireTTY Configuration showing the Kafka folder and the second broker’s saved settings](docs/images/firetty-v0.2.0-configuration.png)
+
+*The larger Configuration window gives the Saved Sessions tree more room.*
+
+At 4K and 150% scaling, the visible window grew from 679 × 847 to 720 × 900 px
+and the tree from 297 × 313 to 338 × 366 px. Dimensions vary with scaling
+and available screen space. Each profile controls the terminal size and
+scrollback under **Window**.
+
+Session names are unique across folders. **Save** under an existing name
+replaces the settings and keeps the folder.
 
 1. In **Saved Sessions**, select **Default Settings** once. Click **New Folder**
    and name the folder `Work`. Select a folder to create a subfolder inside it.
