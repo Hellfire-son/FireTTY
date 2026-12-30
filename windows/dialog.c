@@ -20,6 +20,9 @@
 #include "firetty-product.h"
 #include "firetty/panel.h"
 #include "firetty/tree.h"
+#include "firetty/dialogs.h"
+#else
+#define ft_end_dialog ShinyEndDialog
 #endif
 
 #include <commctrl.h>
@@ -121,7 +124,7 @@ static INT_PTR pds_default_dlgproc(PortableDialogStuff *pds, HWND hwnd,
          */
         ReleaseCapture();
         if (pds->dp->ended)
-            ShinyEndDialog(hwnd, pds->dp->endresult ? 1 : 0);
+            ft_end_dialog(hwnd, pds->dp->endresult ? 1 : 0);
         break;
       case WM_COMMAND:
       case WM_DRAWITEM:
@@ -133,7 +136,7 @@ static INT_PTR pds_default_dlgproc(PortableDialogStuff *pds, HWND hwnd,
         if (pds->initialised) {
             ret = winctrl_handle_command(pds->dp, msg, wParam, lParam);
             if (pds->dp->ended && GetCapture() != hwnd)
-                ShinyEndDialog(hwnd, pds->dp->endresult ? 1 : 0);
+                ft_end_dialog(hwnd, pds->dp->endresult ? 1 : 0);
         } else
             ret = 0;
         return ret;
@@ -145,7 +148,7 @@ static INT_PTR pds_default_dlgproc(PortableDialogStuff *pds, HWND hwnd,
         break;
       case WM_CLOSE:
         quit_help(hwnd);
-        ShinyEndDialog(hwnd, 0);
+        ft_end_dialog(hwnd, 0);
         return 0;
 
         /* Grrr Explorer will maximize Dialogs! */
@@ -227,9 +230,40 @@ static void pds_initdialog_finish(PortableDialogStuff *pds)
 #define LOGEVENT_INITIAL_MAX 128
 #define LOGEVENT_CIRCULAR_MAX 128
 
-static char *events_initial[LOGEVENT_INITIAL_MAX];
-static char *events_circular[LOGEVENT_CIRCULAR_MAX];
-static int ninitial = 0, ncircular = 0, circular_first = 0;
+typedef struct EventLog {
+    char *initial[LOGEVENT_INITIAL_MAX];
+    char *circular[LOGEVENT_CIRCULAR_MAX];
+    int ninitial, ncircular, first;
+    HWND hwnd;
+} EventLog;
+
+#ifdef FIRETTY
+static EventLog *tab_log(WinGuiSeat *wgs)
+{
+    if (!wgs->dialog_state) {
+        EventLog *log = snew(EventLog);
+        memset(log, 0, sizeof(*log));
+        wgs->dialog_state = log;
+    }
+    return wgs->dialog_state;
+}
+
+void ft_free_eventlog(WinGuiSeat *wgs)
+{
+    EventLog *log = wgs->dialog_state;
+    if (log) {
+        for (int i = 0; i < log->ninitial; i++)
+            sfree(log->initial[i]);
+        for (int i = 0; i < log->ncircular; i++)
+            sfree(log->circular[i]);
+        sfree(log);
+        wgs->dialog_state = NULL;
+    }
+}
+#else
+static EventLog default_log;
+HWND event_log_window(void) { return default_log.hwnd; }
+#endif
 
 #define PRINTER_DISABLED_STRING "None (printing disabled)"
 
@@ -251,17 +285,14 @@ void force_normal(HWND hwnd)
     recurse = false;
 }
 
-static char *getevent(int i)
+static char *getevent(EventLog *log, int i)
 {
-    if (i < ninitial)
-        return events_initial[i];
-    if ((i -= ninitial) < ncircular)
-        return events_circular[(circular_first + i) % LOGEVENT_CIRCULAR_MAX];
+    if (i < log->ninitial)
+        return log->initial[i];
+    if ((i -= log->ninitial) < log->ncircular)
+        return log->circular[(log->first + i) % LOGEVENT_CIRCULAR_MAX];
     return NULL;
 }
-
-static HWND logbox;
-HWND event_log_window(void) { return logbox; }
 
 static void update_logbox_horizontal_extent(HWND logbox)
 {
@@ -304,13 +335,22 @@ static void update_logbox_horizontal_extent(HWND logbox)
     SendMessage(listbox, LB_SETHORIZONTALEXTENT, maxwidth, 0);
 }
 
+#ifdef FIRETTY
+static INT_PTR LogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                       void *ctx)
+{
+    EventLog *log = ctx;
+#else
 static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
                                 WPARAM wParam, LPARAM lParam)
 {
+    EventLog *log = &default_log;
+#endif
     int i;
 
     switch (msg) {
       case WM_INITDIALOG: {
+        log->hwnd = hwnd;
         char *str = dupprintf("%s Event Log", appname);
         SetWindowText(hwnd, str);
         sfree(str);
@@ -319,24 +359,21 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
         SendDlgItemMessage(hwnd, IDN_LIST, LB_SETTABSTOPS, 2,
                            (LPARAM) tabs);
 
-        for (i = 0; i < ninitial; i++)
+        for (i = 0; i < log->ninitial + log->ncircular; i++)
             SendDlgItemMessage(hwnd, IDN_LIST, LB_ADDSTRING,
-                               0, (LPARAM) events_initial[i]);
-        for (i = 0; i < ncircular; i++)
-            SendDlgItemMessage(hwnd, IDN_LIST, LB_ADDSTRING,
-                               0, (LPARAM) events_circular[(circular_first + i) % LOGEVENT_CIRCULAR_MAX]);
+                               0, (LPARAM)getevent(log, i));
         update_logbox_horizontal_extent(hwnd);
-
+#ifdef FIRETTY
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+#endif
         return 1;
       }
       case WM_COMMAND:
         switch (LOWORD(wParam)) {
           case IDOK:
           case IDCANCEL:
-            logbox = NULL;
-            SetActiveWindow(GetParent(hwnd));
-            DestroyWindow(hwnd);
-            return 0;
+            SendMessage(hwnd, WM_CLOSE, 0, 0);
+            return 1;
           case IDN_COPY:
             if (HIWORD(wParam) == BN_CLICKED ||
                 HIWORD(wParam) == BN_DOUBLECLICKED) {
@@ -344,7 +381,7 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
                 int *selitems;
                 selcount = SendDlgItemMessage(hwnd, IDN_LIST,
                                               LB_GETSELCOUNT, 0, 0);
-                if (selcount == 0) {   /* don't even try to copy zero items */
+                if (selcount <= 0) {   /* don't even try to copy zero items */
                     MessageBeep(0);
                     break;
                 }
@@ -357,14 +394,17 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
                                                    (LPARAM) selitems);
                     static const unsigned char sel_nl[] = SEL_NL;
 
-                    if (count == 0) {  /* can't copy zero stuff */
+                    if (count <= 0) {  /* can't copy zero stuff */
+                        sfree(selitems);
                         MessageBeep(0);
                         break;
                     }
 
                     strbuf *sb = strbuf_new();
                     for (int i = 0; i < count; i++) {
-                        char *q = getevent(selitems[i]);
+                        char *q = getevent(log, selitems[i]);
+                        if (!q)
+                            continue;
                         put_datapl(sb, ptrlen_from_asciz(q));
                         put_data(sb, sel_nl, sizeof(sel_nl));
                     }
@@ -372,7 +412,7 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
                     strbuf_free(sb);
                     sfree(selitems);
 
-                    for (i = 0; i < (ninitial + ncircular); i++)
+                    for (i = 0; i < log->ninitial + log->ncircular; i++)
                         SendDlgItemMessage(hwnd, IDN_LIST, LB_SETSEL,
                                            false, i);
                 }
@@ -381,9 +421,15 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
         }
         return 0;
       case WM_CLOSE:
-        logbox = NULL;
+#ifdef FIRETTY
+        ft_end_dialog(hwnd, 0);
+#else
         SetActiveWindow(GetParent(hwnd));
         DestroyWindow(hwnd);
+#endif
+        return 1;
+      case WM_DESTROY:
+        log->hwnd = NULL;
         return 0;
     }
     return 0;
@@ -540,7 +586,15 @@ static int expand_config_window(HWND hwnd)
         int width = window.right - window.left;
         int available = work.bottom - work.top;
 
-        for (int extra = 68; extra >= 0; extra--) {
+#ifdef FIRETTY
+        RECT wider = { 0, 0, 18, 0 };
+        if (MapDialogRect(hwnd, &wider))
+            width += min(wider.right, max(0, work.right - work.left - width));
+        int extra_limit = 89;
+#else
+        int extra_limit = 68;
+#endif
+        for (int extra = extra_limit; extra >= 0; extra--) {
             RECT delta = { 0, 0, 0, extra };
             if (!MapDialogRect(hwnd, &delta))
                 break;
@@ -617,8 +671,11 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
     struct treeview_faff tvfaff;
 
 #ifdef FIRETTY
-    if (msg == WM_DESTROY)
+    if (msg == WM_DESTROY) {
+        pds->initialised = false;
         detach_sessions(pds);
+        return false;
+    }
     if (pds->initialised && pds->session_tree) {
         INT_PTR result = 0;
         if (msg == WM_NOTIFY) {
@@ -631,7 +688,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
         if (firetree_message(pds->sessions, hwnd, msg, wParam, lParam,
                              &result)) {
             if (pds->dp->ended && GetCapture() != hwnd)
-                ShinyEndDialog(hwnd, pds->dp->endresult ? 1 : 0);
+                ft_end_dialog(hwnd, pds->dp->endresult ? 1 : 0);
             return result;
         }
     }
@@ -785,7 +842,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                            MB_OK | MB_ICONERROR);
                 sfree(err);
             }
-            ShinyEndDialog(hwnd, 0);
+            ft_end_dialog(hwnd, 0);
         }
         return 0;
 
@@ -887,9 +944,8 @@ void defuse_showwindow(void)
     }
 }
 
-bool do_config(Conf *conf)
+static PortableDialogStuff *config_setup(Conf *conf)
 {
-    bool ret;
     PortableDialogStuff *pds = pds_new(2);
 
     setup_config_box(pds->ctrlbox, false, 0, 0);
@@ -917,26 +973,36 @@ bool do_config(Conf *conf)
 
     pds->dp->shortcuts['g'] = true;          /* the treeview: `Cate&gory' */
 
-    ret = ShinyDialogBox(hinst, MAKEINTRESOURCE(IDD_MAINBOX), "PuTTYConfigBox",
-                         NULL, GenericMainDlgProc, pds);
+    return pds;
+}
 
+static void config_free(PortableDialogStuff *pds)
+{
 #ifdef FIRETTY
     if (pds->sessions)
         firetree_free(pds->sessions);
 #endif
     pds_free(pds);
+}
 
+bool do_config(Conf *conf)
+{
+    PortableDialogStuff *pds = config_setup(conf);
+    int ret = ShinyDialogBox(
+        hinst, MAKEINTRESOURCE(IDD_MAINBOX), "PuTTYConfigBox",
+        NULL, GenericMainDlgProc, pds);
+#ifdef FIRETTY
+    if (ret)
+        ft_startup_profile(conf, firetree_profile(pds->sessions), false);
+#endif
+    config_free(pds);
     return ret;
 }
 
-bool do_reconfig(HWND hwnd, Conf *conf, int protcfginfo)
+static PortableDialogStuff *reconfig_setup(Conf *conf, int protcfginfo)
 {
-    Conf *backup_conf;
-    bool ret;
     int protocol;
     PortableDialogStuff *pds = pds_new(2);
-
-    backup_conf = conf_copy(conf);
 
     protocol = conf_get_int(conf, CONF_protocol);
     setup_config_box(pds->ctrlbox, true, protocol, protcfginfo);
@@ -950,9 +1016,16 @@ bool do_reconfig(HWND hwnd, Conf *conf, int protcfginfo)
 
     pds->dp->shortcuts['g'] = true;          /* the treeview: `Cate&gory' */
 
-    ret = ShinyDialogBox(hinst, MAKEINTRESOURCE(IDD_MAINBOX), "PuTTYConfigBox",
-                         NULL, GenericMainDlgProc, pds);
+    return pds;
+}
 
+bool do_reconfig(HWND hwnd, Conf *conf, int protcfginfo)
+{
+    Conf *backup_conf = conf_copy(conf);
+    PortableDialogStuff *pds = reconfig_setup(conf, protcfginfo);
+    int ret = ShinyDialogBox(
+        hinst, MAKEINTRESOURCE(IDD_MAINBOX), "PuTTYConfigBox",
+        NULL, GenericMainDlgProc, pds);
     pds_free(pds);
 
     if (!ret)
@@ -963,8 +1036,63 @@ bool do_reconfig(HWND hwnd, Conf *conf, int protcfginfo)
     return ret;
 }
 
+#ifdef FIRETTY
+static void config_complete(void *ctx, WinGuiSeat *wgs, int result)
+{
+    PortableDialogStuff *pds = ctx;
+    bool reconfig = !pds->expandable_sessions;
+    Conf *conf = pds->dp->data;
+    const char *source = result > 0 ? firetree_profile(pds->sessions) : NULL;
+    wchar_t *profile = source ? dup_mb_to_wc(CP_ACP, source) : NULL;
+    config_free(pds);
+    if (result <= 0) {
+        conf_free(conf);
+        conf = NULL;
+    }
+    if (result < 0)
+        return;
+    if (reconfig && conf &&
+        (conf_get_int(conf, CONF_logtype) !=
+         conf_get_int(wgs->conf, CONF_logtype) ||
+         !filename_equal(conf_get_filename(conf, CONF_logfilename),
+                         conf_get_filename(wgs->conf, CONF_logfilename))))
+        ft_cancel_log_question(wgs);
+    ft_config_done(wgs, reconfig, conf, profile);
+}
+
+void ft_config_open(HWND frame, WinGuiSeat *wgs, bool reconfig)
+{
+    enum FtDialogType type = reconfig ? FTD_SETTINGS : FTD_NEW;
+    if (ft_dialog_focus(type, wgs))
+        return;
+
+    Conf *conf = reconfig ? conf_copy(wgs->conf) : conf_new();
+    PortableDialogStuff *pds;
+    if (reconfig) {
+        pds = reconfig_setup(conf, wgs->backend ?
+                             backend_cfg_info(wgs->backend) : 0);
+    } else {
+        conf_set_int(conf, CONF_logtype, LGTYP_NONE);
+        do_defaults(NULL, conf);
+        pds = config_setup(conf);
+    }
+    if (!ft_dialog_start(type, wgs, frame, IDD_MAINBOX, "PuTTYConfigBox",
+                         GenericMainDlgProc, config_complete, pds, NULL)) {
+        config_complete(pds, wgs, 0);
+        ft_notice(wgs, "FireTTY Error", "Unable to open configuration.",
+                  MB_ICONERROR | MB_OK);
+    }
+}
+#endif
+
 static void win_gui_eventlog(LogPolicy *lp, const char *string)
 {
+#ifdef FIRETTY
+    EventLog *log = tab_log(container_of(lp, WinGuiSeat, logpolicy));
+#else
+    EventLog *log = &default_log;
+#endif
+    HWND logbox = log->hwnd;
     char timebuf[40];
     char **location;
     struct tm tm;
@@ -972,10 +1100,27 @@ static void win_gui_eventlog(LogPolicy *lp, const char *string)
     tm=ltime();
     strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S\t", &tm);
 
-    if (ninitial < LOGEVENT_INITIAL_MAX)
-        location = &events_initial[ninitial];
-    else
-        location = &events_circular[(circular_first + ncircular) % LOGEVENT_CIRCULAR_MAX];
+    if (log->ninitial < LOGEVENT_INITIAL_MAX)
+        location = &log->initial[log->ninitial++];
+    else if (log->ncircular < LOGEVENT_CIRCULAR_MAX)
+        location = &log->circular[log->ncircular++];
+    else {
+        location = &log->circular[log->first];
+        log->first = (log->first + 1) % LOGEVENT_CIRCULAR_MAX;
+        sfree(log->circular[log->first]);
+        log->circular[log->first] = dupstr("..");
+#ifdef FIRETTY
+        /* Keep the live list in step with the bounded history, including
+         * the marker at its wrap point. Copy uses the same indices. */
+        if (logbox) {
+            for (int i = 0; i < 2; i++)
+                SendDlgItemMessage(logbox, IDN_LIST, LB_DELETESTRING,
+                                   LOGEVENT_INITIAL_MAX, 0);
+            SendDlgItemMessage(logbox, IDN_LIST, LB_INSERTSTRING,
+                               LOGEVENT_INITIAL_MAX, (LPARAM)"..");
+        }
+#endif
+    }
 
     if (*location)
         sfree(*location);
@@ -989,15 +1134,6 @@ static void win_gui_eventlog(LogPolicy *lp, const char *string)
 
         update_logbox_horizontal_extent(logbox);
     }
-    if (ninitial < LOGEVENT_INITIAL_MAX) {
-        ninitial++;
-    } else if (ncircular < LOGEVENT_CIRCULAR_MAX) {
-        ncircular++;
-    } else if (ncircular == LOGEVENT_CIRCULAR_MAX) {
-        circular_first = (circular_first + 1) % LOGEVENT_CIRCULAR_MAX;
-        sfree(events_circular[circular_first]);
-        events_circular[circular_first] = dupstr("..");
-    }
 }
 
 static void win_gui_logging_error(LogPolicy *lp, const char *event)
@@ -1010,15 +1146,26 @@ static void win_gui_logging_error(LogPolicy *lp, const char *event)
     seat_stderr_pl(&wgs->seat, PTRLEN_LITERAL("\r\n"));
 }
 
+#ifdef FIRETTY
+void ft_showeventlog(WinGuiSeat *wgs)
+{
+    if (!ft_dialog_focus(FTD_LOG, wgs) &&
+        !ft_dialog_start(FTD_LOG, wgs, ft_frame_hwnd(), IDD_LOGBOX,
+                         NULL, LogProc, NULL, tab_log(wgs), NULL))
+        ft_notice(wgs, "FireTTY Error", "Unable to open the event log.",
+                  MB_ICONERROR | MB_OK);
+}
+#else
 void showeventlog(HWND hwnd)
 {
-    if (!logbox) {
-        logbox = CreateDialog(hinst, MAKEINTRESOURCE(IDD_LOGBOX),
-                              hwnd, LogProc);
-        ShowWindow(logbox, SW_SHOWNORMAL);
+    if (!default_log.hwnd) {
+        default_log.hwnd = CreateDialog(hinst, MAKEINTRESOURCE(IDD_LOGBOX),
+                                        hwnd, LogProc);
+        ShowWindow(default_log.hwnd, SW_SHOWNORMAL);
     }
-    SetActiveWindow(logbox);
+    SetActiveWindow(default_log.hwnd);
 }
+#endif
 
 void showabout(HWND hwnd)
 {
@@ -1029,7 +1176,67 @@ struct hostkey_dialog_ctx {
     SeatDialogText *text;
     bool has_title;
     const char *helpctx;
+#ifdef FIRETTY
+    HFONT bold_font;
+    uint64_t id, generation;
+    char *host, *keytype, *keystr;
+    int port;
+    void (*answer)(void *, SeatPromptResult);
+    void (*log_choice)(void *, int);
+    void *callback_ctx;
+#endif
 };
+
+#ifdef FIRETTY
+/* The caller can free its text immediately on return, even when waiting
+ * for a callback. Keep every item, including the host-key details. */
+static struct hostkey_dialog_ctx *question_new(
+    WinGuiSeat *wgs, SeatDialogText *text)
+{
+    struct hostkey_dialog_ctx *ctx = snew(struct hostkey_dialog_ctx);
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->id = wgs->tab_id;
+    ctx->generation = wgs->generation;
+    ctx->text = seat_dialog_text_new();
+    if (text) {
+        for (size_t i = 0; i < text->nitems; i++) {
+            SeatDialogTextItem *item = &text->items[i];
+            seat_dialog_text_append(ctx->text, item->type, "%s", item->text);
+            if (item->type == SDT_SCARY_HEADING)
+                ctx->has_title = true;
+        }
+    }
+    return ctx;
+}
+
+static void question_complete(void *vctx, WinGuiSeat *wgs, int result)
+{
+    struct hostkey_dialog_ctx *ctx = vctx;
+    /* A cancelled generation does not own a live continuation. */
+    if (wgs && result >= 0) {
+        if (ctx->log_choice) {
+            ctx->log_choice(ctx->callback_ctx,
+                            result == IDC_HK_ACCEPT ? 2 :
+                            result == IDC_HK_ONCE ? 1 : 0);
+        } else if (ctx->answer && !wgs->session_closed &&
+                   !wgs->stopping && !wgs->closing) {
+            if (ctx->host && result == IDC_HK_ACCEPT)
+                store_host_key(&wgs->seat, ctx->host, ctx->port,
+                               ctx->keytype, ctx->keystr);
+            bool accepted = result == IDC_HK_ACCEPT ||
+                (ctx->host && result == IDC_HK_ONCE);
+            ctx->answer(ctx->callback_ctx, accepted ? SPR_OK : SPR_USER_ABORT);
+        }
+    }
+    seat_dialog_text_free(ctx->text);
+    sfree(ctx->host);
+    sfree(ctx->keytype);
+    sfree(ctx->keystr);
+    if (ctx->bold_font)
+        DeleteObject(ctx->bold_font);
+    sfree(ctx);
+}
+#endif
 
 static INT_PTR HostKeyMoreInfoProc(HWND hwnd, UINT msg, WPARAM wParam,
                                    LPARAM lParam, void *vctx)
@@ -1136,13 +1343,13 @@ static INT_PTR HostKeyMoreInfoProc(HWND hwnd, UINT msg, WPARAM wParam,
       case WM_COMMAND:
         switch (LOWORD(wParam)) {
           case IDOK:
-            ShinyEndDialog(hwnd, 0);
-            return 0;
+            ft_end_dialog(hwnd, 0);
+            return 1;
         }
         return 0;
       case WM_CLOSE:
-        ShinyEndDialog(hwnd, 0);
-        return 0;
+        ft_end_dialog(hwnd, 0);
+        return 1;
     }
     return 0;
 }
@@ -1193,12 +1400,23 @@ static INT_PTR HostKeyDialogProc(HWND hwnd, UINT msg,
             dlg_text, &scary_heading, ctx->text);
 
         LPCTSTR iconid = IDI_QUESTION;
+#ifdef FIRETTY
+        if (!ctx->host && ctx->answer)
+            iconid = IDI_WARNING;
+#endif
         if (scary_heading) {
             SetDlgItemText(hwnd, IDC_HK_TITLE, scary_heading);
             iconid = IDI_WARNING;
         }
 
-        SetDlgItemText(hwnd, IDC_HK_TEXT, dlg_text->s);
+#ifdef FIRETTY
+        if (ctx->log_choice) {
+            wchar_t *wide = decode_utf8_to_wide_string(dlg_text->s);
+            SetDlgItemTextW(hwnd, IDC_HK_TEXT, wide);
+            sfree(wide);
+        } else
+#endif
+            SetDlgItemText(hwnd, IDC_HK_TEXT, dlg_text->s);
         MakeDlgItemBorderless(hwnd, IDC_HK_TEXT);
         strbuf_free(dlg_text);
 
@@ -1220,6 +1438,12 @@ static INT_PTR HostKeyDialogProc(HWND hwnd, UINT msg,
         height *= 8; /* height of a text line, by definition of dialog units */
 
         int edittop = ctx->has_title ? 40 : 20;
+        UINT posflags = SWP_NOREDRAW | SWP_NOZORDER;
+#ifdef FIRETTY
+        /* Sizing the hidden popup must not activate it. The dispatcher
+         * will decide whether the question should take focus. */
+        posflags |= SWP_NOACTIVATE;
+#endif
 
         RECT r;
         r.left = 40;
@@ -1229,7 +1453,7 @@ static INT_PTR HostKeyDialogProc(HWND hwnd, UINT msg,
         MapDialogRect(hwnd, &r);
         SetWindowPos(GetDlgItem(hwnd, IDC_HK_TEXT), NULL,
                      r.left, r.top, r.right, r.bottom,
-                     SWP_NOREDRAW | SWP_NOZORDER);
+                     posflags);
 
         static const struct {
             int id, x;
@@ -1247,7 +1471,7 @@ static INT_PTR HostKeyDialogProc(HWND hwnd, UINT msg,
             r.right = r.bottom = 0;
             MapDialogRect(hwnd, &r);
             SetWindowPos(ctl, NULL, r.left, r.top, 0, 0,
-                         SWP_NOSIZE | SWP_NOREDRAW | SWP_NOZORDER);
+                         SWP_NOSIZE | posflags);
         }
 
         r.left = r.top = r.right = 0;
@@ -1264,7 +1488,7 @@ static INT_PTR HostKeyDialogProc(HWND hwnd, UINT msg,
 
         SetWindowPos(hwnd, NULL, 0, 0, r.right - r.left,
                      r.bottom - r.top + newheight - oldheight,
-                     SWP_NOMOVE | SWP_NOREDRAW | SWP_NOZORDER);
+                     SWP_NOMOVE | posflags);
 
         HANDLE icon = LoadImage(
             NULL, iconid, IMAGE_ICON,
@@ -1272,15 +1496,35 @@ static INT_PTR HostKeyDialogProc(HWND hwnd, UINT msg,
             LR_SHARED);
         SendDlgItemMessage(hwnd, IDC_HK_ICON, STM_SETICON, (WPARAM)icon, 0);
 
+#ifdef FIRETTY
+        if (!ctx->host) {
+            /* Reuse the same native alert template. Preserve the
+             * original negative default and the three log-file choices. */
+            DestroyWindow(GetDlgItem(hwnd, IDC_HK_MOREINFO));
+            DestroyWindow(GetDlgItem(hwnd, IDHELP));
+            SetDlgItemText(hwnd, IDC_HK_ACCEPT, "&Yes");
+            if (ctx->log_choice) {
+                SetDlgItemText(hwnd, IDC_HK_ONCE, "&No");
+            } else {
+                DestroyWindow(GetDlgItem(hwnd, IDC_HK_ONCE));
+                SetDlgItemText(hwnd, IDCANCEL, "&No");
+            }
+        } else
+#endif
         if (!has_help()) {
             HWND item = GetDlgItem(hwnd, IDHELP);
             if (item)
                 DestroyWindow(item);
         }
 
+#ifdef FIRETTY
+        /* The modeless dispatcher sets the owner label and decides
+         * whether this question may take focus. */
+        return false;
+#else
         ShowWindow(hwnd, SW_SHOWNORMAL);
-
         return 1;
+#endif
       }
       case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wParam;
@@ -1295,7 +1539,13 @@ static INT_PTR HostKeyDialogProc(HWND hwnd, UINT msg,
             if (GetObject(prev_font, sizeof(lf), &lf)) { 
                 lf.lfWeight = FW_BOLD;
                 lf.lfHeight = lf.lfHeight * 3 / 2;
+#ifdef FIRETTY
+                if (!ctx->bold_font)
+                    ctx->bold_font = CreateFontIndirect(&lf);
+                HFONT bold_font = ctx->bold_font;
+#else
                 HFONT bold_font = CreateFontIndirect(&lf);
+#endif
                 if (bold_font)
                     SelectObject(hdc, bold_font);
             }
@@ -1308,22 +1558,33 @@ static INT_PTR HostKeyDialogProc(HWND hwnd, UINT msg,
           case IDC_HK_ACCEPT:
           case IDC_HK_ONCE:
           case IDCANCEL:
-            ShinyEndDialog(hwnd, LOWORD(wParam));
-            return 0;
+            ft_end_dialog(hwnd, LOWORD(wParam));
+            return 1;
           case IDHELP: {
             launch_help(hwnd, ctx->helpctx);
             return 0;
           }
           case IDC_HK_MOREINFO: {
+#ifdef FIRETTY
+            WinGuiSeat *wgs = ft_find_seat(ctx->id, ctx->generation);
+            if (ctx->host && wgs && !ft_dialog_focus(FTD_INFO, wgs)) {
+                struct hostkey_dialog_ctx *more = question_new(wgs, ctx->text);
+                if (!ft_dialog_start(FTD_INFO, wgs, hwnd, IDD_HK_MOREINFO,
+                                     "PuTTYHostKeyMoreInfo", HostKeyMoreInfoProc,
+                                     question_complete, more, NULL))
+                    question_complete(more, NULL, -1);
+            }
+#else
             ShinyDialogBox(hinst, MAKEINTRESOURCE(IDD_HK_MOREINFO),
                            "PuTTYHostKeyMoreInfo", hwnd,
                            HostKeyMoreInfoProc, ctx);
+#endif
           }
         }
         return 0;
       case WM_CLOSE:
-        ShinyEndDialog(hwnd, IDCANCEL);
-        return 0;
+        ft_end_dialog(hwnd, IDCANCEL);
+        return 1;
     }
     return 0;
 }
@@ -1341,6 +1602,26 @@ const SeatDialogPromptDescriptions *win_seat_prompt_descriptions(Seat *seat)
     return &descs;
 }
 
+#ifdef FIRETTY
+static SeatPromptResult ask_question(
+    WinGuiSeat *wgs, struct hostkey_dialog_ctx *ctx,
+    void (*answer)(void *ctx, SeatPromptResult result), void *cbctx)
+{
+    ctx->answer = answer;
+    ctx->callback_ctx = cbctx;
+    if (answer &&
+        ft_dialog_start(FTD_QUESTION, wgs, ft_frame_hwnd(), IDD_HOSTKEY,
+                        "PuTTYHostKeyDialog", HostKeyDialogProc,
+                        question_complete, ctx, cbctx)) {
+        SeatPromptResult spr = SPR_INCOMPLETE;
+        spr.cancel = ft_cancel_prompt;
+        return spr;
+    }
+    question_complete(ctx, NULL, -1);
+    return SPR_SW_ABORT("Unable to display security question");
+}
+#endif
+
 SeatPromptResult win_seat_confirm_ssh_host_key(
     Seat *seat, const char *host, int port, const char *keytype,
     char *keystr, SeatDialogText *text, HelpCtx helpctx,
@@ -1348,6 +1629,15 @@ SeatPromptResult win_seat_confirm_ssh_host_key(
 {
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
 
+#ifdef FIRETTY
+    struct hostkey_dialog_ctx *ctx = question_new(wgs, text);
+    ctx->host = dupstr(host);
+    ctx->port = port;
+    ctx->keytype = dupstr(keytype);
+    ctx->keystr = dupstr(keystr);
+    ctx->helpctx = helpctx;
+    return ask_question(wgs, ctx, callback, cbctx);
+#else
     struct hostkey_dialog_ctx ctx[1];
     ctx->text = text;
     ctx->helpctx = helpctx;
@@ -1364,6 +1654,7 @@ SeatPromptResult win_seat_confirm_ssh_host_key(
     }
 
     return SPR_USER_ABORT;
+#endif
 }
 
 /*
@@ -1374,6 +1665,10 @@ SeatPromptResult win_seat_confirm_weak_crypto_primitive(
     Seat *seat, SeatDialogText *text,
     void (*callback)(void *ctx, SeatPromptResult result), void *ctx)
 {
+#ifdef FIRETTY
+    WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
+    return ask_question(wgs, question_new(wgs, text), callback, ctx);
+#else
     strbuf *dlg_text = strbuf_new();
     const char *dlg_title = process_seatdialogtext(dlg_text, NULL, text);
 
@@ -1386,24 +1681,14 @@ SeatPromptResult win_seat_confirm_weak_crypto_primitive(
         return SPR_OK;
     else
         return SPR_USER_ABORT;
+#endif
 }
 
 SeatPromptResult win_seat_confirm_weak_cached_hostkey(
     Seat *seat, SeatDialogText *text,
     void (*callback)(void *ctx, SeatPromptResult result), void *ctx)
 {
-    strbuf *dlg_text = strbuf_new();
-    const char *dlg_title = process_seatdialogtext(dlg_text, NULL, text);
-
-    int mbret = MessageBox(NULL, dlg_text->s, dlg_title,
-                           MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
-    socket_reselect_all();
-    strbuf_free(dlg_text);
-
-    if (mbret == IDYES)
-        return SPR_OK;
-    else
-        return SPR_USER_ABORT;
+    return win_seat_confirm_weak_crypto_primitive(seat, text, callback, ctx);
 }
 
 /*
@@ -1423,12 +1708,27 @@ static int win_gui_askappend(LogPolicy *lp, Filename *filename,
         "or Cancel to disable logging.";
     char *message;
     char *mbtitle;
-    int mbret;
-
     message = dupprintf(msgtemplate, FILENAME_MAX, filename->utf8path);
     mbtitle = dupprintf("%s Log to File", appname);
 
-    mbret = message_box(NULL, message, mbtitle,
+#ifdef FIRETTY
+    WinGuiSeat *wgs = container_of(lp, WinGuiSeat, logpolicy);
+    struct hostkey_dialog_ctx *q = question_new(wgs, NULL);
+    q->log_choice = callback;
+    q->callback_ctx = ctx;
+    seat_dialog_text_append(q->text, SDT_TITLE, "%s", mbtitle);
+    seat_dialog_text_append(q->text, SDT_PARA, "%s", message);
+    sfree(message);
+    sfree(mbtitle);
+    if (callback &&
+        ft_dialog_start(FTD_LOG_ASK, wgs, ft_frame_hwnd(), IDD_HOSTKEY,
+                        "PuTTYHostKeyDialog", HostKeyDialogProc,
+                        question_complete, q, NULL))
+        return -1;
+    question_complete(q, NULL, -1);
+    return 0;
+#else
+    int mbret = message_box(NULL, message, mbtitle,
                         MB_ICONQUESTION | MB_YESNOCANCEL | MB_DEFBUTTON3,
                         true, 0);
 
@@ -1443,6 +1743,7 @@ static int win_gui_askappend(LogPolicy *lp, Filename *filename,
         return 1;
     else
         return 0;
+#endif
 }
 
 const LogPolicyVtable win_gui_logpolicy_vt = {

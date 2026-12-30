@@ -263,8 +263,10 @@ static char *serial_init(const BackendVtable *vt, Seat *seat,
     sfree(serfilename);
 
     err = serial_configure(serial, serport, conf);
-    if (err)
+    if (err) {
+        CloseHandle(serport);
         return err;
+    }
 
     serial->port = serport;
     serial->out = handle_output_new(serport, serial_sentdata, serial,

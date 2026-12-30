@@ -732,6 +732,7 @@ typedef struct HandleWaitList {
 HandleWaitList *get_handle_wait_list(void);
 void handle_wait_activate(HandleWaitList *hwl, int index);
 void handle_wait_list_free(HandleWaitList *hwl);
+bool handle_wait_gui(DWORD timeout);
 
 /*
  * Pageant-related pathnames.

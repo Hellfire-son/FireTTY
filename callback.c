@@ -72,9 +72,15 @@ void delete_callbacks(
 static bool callback_is_for_context(
     void *predicate_ctx, toplevel_callback_fn_t fn, void *callback_ctx)
 {
-    return callback_ctx == predicate_ctx ||
-        (fn == run_idempotent_callback &&
-         ((struct IdempotentCallback *)callback_ctx)->ctx == predicate_ctx);
+    if (fn == run_idempotent_callback) {
+        struct IdempotentCallback *ic = callback_ctx;
+        if (ic == predicate_ctx || ic->ctx == predicate_ctx) {
+            /* A surviving owner can now queue this callback again. */
+            ic->queued = false;
+            return true;
+        }
+    }
+    return callback_ctx == predicate_ctx;
 }
 
 void delete_callbacks_for_context(void *ctx)

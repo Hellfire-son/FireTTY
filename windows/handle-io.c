@@ -600,7 +600,11 @@ static void handle_ready(struct handle *h)
          * the actual I/O result. We just signal the thread to die if
          * we haven't yet done so, or destroy the handle if not.
          */
-        if (h->u.g.done) {
+        /* EOF and I/O errors are the worker's final notification too.
+         * In that case there is no thread left to acknowledge 'done'. */
+        if (h->u.g.done ||
+            (h->type == HT_INPUT && !h->u.i.len) ||
+            (h->type == HT_OUTPUT && h->u.o.writeerr)) {
             handle_destroy(h);
         } else {
             h->u.g.done = true;

@@ -808,6 +808,14 @@ static void session_control(struct ctlpos *cp, const wchar_t *cls,
 {
     RECT r = { cp->xoff + GAPBETWEEN, cp->ypos, cp->width, height };
     MapDialogRect(cp->hwnd, &r);
+    /* Row increments are 8 DLU. Keep the final extra step from using
+     * the bottom margin of the enlarged group. Round the inset down so
+     * that half-pixel rounding goes to the tree, not the gap. */
+    if (height > 125) {
+        RECT unit = { 0, 0, 0, 8 };
+        MapDialogRect(cp->hwnd, &unit);
+        r.bottom -= unit.bottom * GAPBETWEEN / 8;
+    }
     HWND w = CreateWindowExW(
         WS_EX_CLIENTEDGE, cls, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
         r.left, r.top, r.right, r.bottom, cp->hwnd,
@@ -1445,6 +1453,10 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
                 /*
                  * We're splitting into multiple columns.
                  */
+#ifdef FIRETTY
+                FirePanel *sessions = i + 1 < s->ncontrols ?
+                    firetty_panel(s->ctrls[i+1]) : NULL;
+#endif
                 int lpercent, rpercent, lx, rx, i;
 
                 ncols = ctrl->columns.ncols;
@@ -1463,6 +1475,27 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
                     columns[i].width = rx - lx - GAPBETWEEN;
                     lpercent = rpercent;
                 }
+#ifdef FIRETTY
+                /* The first control identifies the initial Session
+                 * panel, including both splits of Saved Sessions.
+                 * Keep button widths at the original 300 DLU layout. */
+                if (sessions && sessions->list) {
+                    if (ncols == 2) {
+                        columns[0].width = cp->width - GAPBETWEEN - 42;
+                        columns[1].width = 42;
+                        columns[1].xoff = cp->xoff + cp->width - 42;
+                    } else if (ncols == 5) {
+                        /* Grow the empty column between Help and Open. */
+                        int grow = cp->width + GAPBETWEEN - 291;
+                        for (i = 0; i < 5; i++) {
+                            columns[i].xoff = cp->xoff + i * 291 / 5 +
+                                (i >= 3 ? grow : 0);
+                            columns[i].width = (i+1) * 291 / 5 -
+                                i * 291 / 5 - GAPBETWEEN + (i == 2 ? grow : 0);
+                        }
+                    }
+                }
+#endif
             } else {
                 /*
                  * We're recombining the various columns into one.

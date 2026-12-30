@@ -192,6 +192,7 @@ static void rlogin_startup(Rlogin *rlogin, SeatPromptResult spr,
         p = conf_get_str(rlogin->conf, CONF_termspeed);
         sk_write(rlogin->s, p, strspn(p, "0123456789"));
         rlogin->bufsize = sk_write(rlogin->s, &z, 1);
+        seat_notify_session_started(rlogin->seat);
     }
 
     rlogin->prompt = NULL;

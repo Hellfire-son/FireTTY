@@ -110,6 +110,8 @@ static void ssh1_login_free(PacketProtocolLayer *ppl)
     struct ssh1_login_state *s =
         container_of(ppl, struct ssh1_login_state, ppl);
 
+    spr_cancel_pending(&s->spr, s);
+
     if (s->successor_layer)
         ssh_ppl_free(s->successor_layer);
 

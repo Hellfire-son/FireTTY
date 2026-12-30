@@ -41,7 +41,6 @@ struct timer {
 };
 
 static tree234 *timers = NULL;
-static tree234 *timer_contexts = NULL;
 static unsigned long now = 0L;
 
 static int compare_timers(void *av, void *bv)
@@ -86,22 +85,10 @@ static int compare_timers(void *av, void *bv)
     return 0;
 }
 
-static int compare_timer_contexts(void *av, void *bv)
-{
-    char *a = (char *)av;
-    char *b = (char *)bv;
-    if (a < b)
-        return -1;
-    else if (a > b)
-        return +1;
-    return 0;
-}
-
 static void init_timers(void)
 {
     if (!timers) {
         timers = newtree234(compare_timers);
-        timer_contexts = newtree234(compare_timer_contexts);
         now = GETTICKCOUNT();
     }
 }
@@ -132,8 +119,7 @@ unsigned long schedule_timer(int ticks, timer_fn_t fn, void *ctx)
 
     if (t != add234(timers, t)) {
         sfree(t);                      /* identical timer already exists */
-    } else {
-        add234(timer_contexts, t->ctx);/* don't care if this fails */
+        return when;
     }
 
     first = (struct timer *)index234(timers, 0);
@@ -178,15 +164,8 @@ bool run_timers(unsigned long anow, unsigned long *next)
         if (!first)
             return false;              /* no timers remaining */
 
-        if (find234(timer_contexts, first->ctx, NULL) == NULL) {
-            /*
-             * This timer belongs to a context that has been
-             * expired. Delete it without running.
-             */
-            delpos234(timers, 0);
-            sfree(first);
-        } else if (now - (first->when_set - 10) >
-                   first->now - (first->when_set - 10)) {
+        if (now - (first->when_set - 10) >
+            first->now - (first->when_set - 10)) {
             /*
              * This timer is active and has reached its running
              * time. Run it.
@@ -213,10 +192,15 @@ void expire_timer_context(void *ctx)
     init_timers();
 
     /*
-     * We don't bother to check the return value; if the context
-     * already wasn't in the tree (presumably because no timers
-     * ever actually got scheduled for it) then that's fine and we
-     * simply don't need to do anything.
+     * Remove the records now. A new session can reuse ctx's address
+     * and schedule its own timer before run_timers is called again.
+     * That must not reactivate the previous session's timers.
      */
-    del234(timer_contexts, ctx);
+    for (int i = count234(timers); i-- > 0;) {
+        struct timer *t = index234(timers, i);
+        if (t->ctx == ctx) {
+            delpos234(timers, i);
+            sfree(t);
+        }
+    }
 }

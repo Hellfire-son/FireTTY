@@ -126,7 +126,7 @@ if(WIN32)
     int main(void) { return 0; }" FIRETTY_X64)
   if(FIRETTY_X64)
     # Keep the product version independent of PuTTY's protocol version.
-    set(FIRETTY_VERSION "0.1.0")
+    set(FIRETTY_VERSION "0.2.0")
     string(REPLACE "." "," FIRETTY_VERSION_RC "${FIRETTY_VERSION}.0")
     configure_file(firetty/product.h.in
                    ${GENERATED_SOURCES_DIR}/firetty-product.h @ONLY)
@@ -139,6 +139,7 @@ if(WIN32)
     target_sources(firetty PRIVATE
       ${CMAKE_SOURCE_DIR}/config.c
       dialog.c controls.c storage.c jump-list.c
+      firetty/frame.c firetty/dialogs.c firetty/close.c firetty/notice.rc
       firetty/tree.c firetty/store.c firetty/folder.rc
       firetty/profile.c firetty/winscp.c)
     target_link_libraries(firetty wintrust crypt32 version)
@@ -237,3 +238,6 @@ target_link_libraries(test_terminal
   guiterminal settings eventloop utils ${platform_libraries})
 
 add_sources_from_current_dir(test_conf no-jump-list.c handle-wait.c)
+
+add_executable(test_event_lifetime test/test_event_lifetime.c)
+target_link_libraries(test_event_lifetime eventloop utils ${platform_libraries})

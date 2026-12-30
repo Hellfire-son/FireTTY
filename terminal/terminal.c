@@ -2131,6 +2131,9 @@ void term_free(Terminal *term)
         printer_finish_job(term->print_job);
     bufchain_clear(&term->printer_buf);
     sfree(term->paste_buffer);
+    sfree(term->last_selected_text);
+    sfree(term->last_selected_attr);
+    sfree(term->last_selected_tc);
     sfree(term->ltemp);
     sfree(term->wcFrom);
     sfree(term->wcTo);

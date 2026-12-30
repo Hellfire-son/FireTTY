@@ -9,7 +9,12 @@ typedef struct WinGuiSeat WinGuiSeat;
 struct PopupMenu {
     HMENU menu;
 };
-enum { SYSMENU, CTXMENU };             /* indices into popup_menus field */
+#ifdef FIRETTY
+/* The frame mirrors the active terminal's popup in its system menu. */
+enum { CTXMENU, NPOPUPS };
+#else
+enum { SYSMENU, CTXMENU, NPOPUPS };
+#endif
 
 #define FONT_NORMAL 0
 #define FONT_BOLD 1
@@ -52,6 +57,16 @@ extern struct WinGuiSeatListNode wgslisthead; /* static end pointer */
 
 struct WinGuiSeat {
     struct WinGuiSeatListNode wgslistnode;
+#ifdef FIRETTY
+    uint64_t tab_id, generation;
+    uint64_t connected_generation;
+    wchar_t *profile_name;
+    bool initial_tab, stopping, closing, restarting;
+    void *dialog_state;
+    HICON trust_icon;
+    HANDLE input_context;
+    struct sesslist saved;
+#endif
 
     Seat seat;
     TermWin termwin;
@@ -84,7 +99,7 @@ struct WinGuiSeat {
     HMENU specials_menu;
     int n_specials;
 
-    struct PopupMenu popup_menus[2];
+    struct PopupMenu popup_menus[NPOPUPS];
     HMENU savedsess_menu;
 
     Conf *conf;

@@ -21,6 +21,11 @@
 #include "security-api.h"
 #include "win-gui-seat.h"
 #include "tree234.h"
+#ifdef FIRETTY
+#include "firetty/dialogs.h"
+#include "firetty/frame.h"
+#include "firetty/store.h"
+#endif
 
 #ifdef NO_MULTIMON
 #include <multimon.h>
@@ -95,6 +100,9 @@
 #endif
 
 static Mouse_Button translate_button(WinGuiSeat *wgs, Mouse_Button button);
+#ifdef FIRETTY
+static void update_mouse_pointer(WinGuiSeat *wgs);
+#endif
 static void show_mouseptr(WinGuiSeat *wgs, bool show);
 static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
@@ -109,14 +117,20 @@ static void update_savedsess_menu(WinGuiSeat *wgs);
 static void init_winfuncs(void);
 
 static bool is_full_screen(WinGuiSeat *wgs);
+#ifndef FIRETTY
 static void make_full_screen(WinGuiSeat *wgs);
 static void clear_full_screen(WinGuiSeat *wgs);
+#endif
 static void flip_full_screen(WinGuiSeat *wgs);
+#ifndef FIRETTY
 static void process_clipdata(WinGuiSeat *wgs, HGLOBAL clipdata, bool unicode);
+#endif
 static void setup_clipboards(Terminal *, Conf *);
 
 /* Window layout information */
+#ifndef FIRETTY
 static void reset_window(WinGuiSeat *wgs, int reinit);
+#endif
 
 static void flash_window(WinGuiSeat *wgs, int mode);
 static void sys_cursor_update(WinGuiSeat *wgs);
@@ -125,7 +139,27 @@ static bool get_workingarea_rect(WinGuiSeat *wgs, RECT *ss);
 
 static void conf_cache_data(WinGuiSeat *wgs);
 
+static void make_caret_bitmap(WinGuiSeat *wgs)
+{
+    int size = (wgs->font_width + 15) / 16 * 2 * wgs->font_height;
+    char *bits = snewn(size, char);
+    memset(bits, 0, size);
+    wgs->caretbm = CreateBitmap(wgs->font_width, wgs->font_height, 1, 1, bits);
+    sfree(bits);
+}
+
+#ifdef FIRETTY
+#define saved_sessions(s) ((s)->saved)
+#define top_window(s) ft_frame_hwnd()
+/* Route local paste through the front end, just like system paste, so
+ * it can be cancelled independently of the lifetime of the Terminal. */
+#define LOCAL_PASTE N_CLIPBOARDS
+#else
+#define LOCAL_PASTE CLIP_LOCAL
 static struct sesslist sesslist;       /* for saved-session menu */
+#define saved_sessions(s) sesslist
+#define top_window(s) ((s)->term_hwnd)
+#endif
 
 enum MONITOR_DPI_TYPE { MDT_EFFECTIVE_DPI, MDT_ANGULAR_DPI, MDT_RAW_DPI, MDT_DEFAULT };
 DECL_WINDOWS_FUNCTION(static, BOOL, GetMonitorInfoA, (HMONITOR, LPMONITORINFO));
@@ -204,7 +238,12 @@ static const TermWinVtable windows_termwin_vt = {
     .unthrottle = wintw_unthrottle,
 };
 
+#ifdef FIRETTY
+#define trust_mark(s) ((s)->trust_icon)
+#else
 static HICON trust_icon = INVALID_HANDLE_VALUE;
+#define trust_mark(s) trust_icon
+#endif
 
 const bool share_can_be_downstream = true;
 const bool share_can_be_upstream = true;
@@ -238,6 +277,13 @@ static size_t win_seat_output(
 static bool win_seat_eof(Seat *seat);
 static SeatPromptResult win_seat_get_userpass_input(Seat *seat, prompts_t *p);
 static void win_seat_notify_remote_exit(Seat *seat);
+#ifdef FIRETTY
+static void win_seat_notify_session_started(Seat *seat)
+{
+    WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
+    ft_connected(wgs->tab_id, wgs->generation);
+}
+#endif
 static void win_seat_connection_fatal(Seat *seat, const char *msg);
 static void win_seat_nonfatal(Seat *seat, const char *msg);
 static void win_seat_update_specials_menu(Seat *seat);
@@ -253,7 +299,11 @@ static const SeatVtable win_seat_vt = {
     .sent = nullseat_sent,
     .banner = nullseat_banner_to_stderr,
     .get_userpass_input = win_seat_get_userpass_input,
+#ifdef FIRETTY
+    .notify_session_started = win_seat_notify_session_started,
+#else
     .notify_session_started = nullseat_notify_session_started,
+#endif
     .notify_remote_exit = win_seat_notify_remote_exit,
     .notify_remote_disconnect = nullseat_notify_remote_disconnect,
     .connection_fatal = win_seat_connection_fatal,
@@ -282,12 +332,24 @@ static const SeatVtable win_seat_vt = {
 static void start_backend(WinGuiSeat *wgs)
 {
     const struct BackendVtable *vt;
-    char *error, *realhost;
+    char *error, *realhost = NULL;
     int i;
 
     wgs->cmdline_get_passwd_state = cmdline_get_passwd_input_state_new;
 
+#ifdef FIRETTY
+    vt = backend_vt_from_proto(conf_get_int(wgs->conf, CONF_protocol));
+    if (!vt) {
+        ft_notice(wgs, "FireTTY Error", "Unsupported protocol.", MB_ICONERROR);
+        ft_stop(wgs, false);
+        return;
+    }
+    /* A command-line demo backend belongs to the initial seat only. */
+    if (wgs->initial_tab)
+        vt = backend_vt_from_conf(wgs->conf);
+#else
     vt = backend_vt_from_conf(wgs->conf);
+#endif
 
     seat_set_trust_status(&wgs->seat, true);
     error = backend_init(vt, &wgs->seat, &wgs->backend, wgs->logctx, wgs->conf,
@@ -307,11 +369,24 @@ static void start_backend(WinGuiSeat *wgs)
                             conf_dest(wgs->conf), error);
         }
         sfree(error);
+#ifdef FIRETTY
+        sfree(realhost);
+        ft_notice(wgs, str, msg, MB_ICONERROR);
+        sfree(str);
+        sfree(msg);
+        ft_stop(wgs, false);
+        return;
+#else
         MessageBox(NULL, msg, str, MB_ICONERROR | MB_OK);
         sfree(str);
         sfree(msg);
         exit(0);
+#endif
     }
+#ifdef FIRETTY
+    if (wgs->restarting)
+        term_pwron(wgs->term, false);
+#endif
     term_setup_window_titles(wgs->term, realhost);
     sfree(realhost);
 
@@ -336,7 +411,20 @@ static void start_backend(WinGuiSeat *wgs)
         DeleteMenu(wgs->popup_menus[i].menu, IDM_RESTART, MF_BYCOMMAND);
     }
 
+#ifdef FIRETTY
+    if (wgs->stopping)
+        return;
+#endif
     wgs->session_closed = false;
+#ifdef FIRETTY
+    /* A successful serial_init has already opened and configured the
+     * device. Network backends report readiness asynchronously. */
+    if (vt->protocol == PROT_SERIAL)
+        win_seat_notify_session_started(&wgs->seat);
+    /* A new child can receive its focus update before backend_init.
+     * Publish the initial window title even for a silent server. */
+    term_update(wgs->term);
+#endif
 }
 
 static void close_session(void *vctx)
@@ -441,11 +529,40 @@ char *terminal_window_class_a(void)
 
 HINSTANCE hinst;
 
+#ifdef FIRETTY
+WinGuiSeat *ft_new_seat(Conf *conf)
+#else
+static WinGuiSeat *new_seat(Conf *conf)
+#endif
+{
+    WinGuiSeat *wgs = snew(WinGuiSeat);
+    memset(wgs, 0, sizeof(*wgs));
+    wgs_link(wgs);
+
+    wgs->seat.vt = &win_seat_vt;
+    wgs->logpolicy.vt = &win_gui_logpolicy_vt;
+    wgs->termwin.vt = &windows_termwin_vt;
+
+    wgs->caret_x = wgs->caret_y = -1;
+    wgs->busy_status = BUSY_NOT;
+    wgs->conf = conf;
+#ifdef FIRETTY
+    wgs->trust_icon = INVALID_HANDLE_VALUE;
+#endif
+    return wgs;
+}
+
+#ifndef FIRETTY
+static void setup_terminal(WinGuiSeat *wgs, HINSTANCE inst);
+#endif
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 {
+#ifndef FIRETTY
     MSG msg;
+#endif
     HRESULT hr;
-    int guess_width, guess_height;
+
 
     dll_hijacking_protection();
     enable_dit();
@@ -483,18 +600,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
     setup_gui_timing();
 
-    WinGuiSeat *wgs = snew(WinGuiSeat);
-    memset(wgs, 0, sizeof(*wgs));
-    wgs_link(wgs);
-
-    wgs->seat.vt = &win_seat_vt;
-    wgs->logpolicy.vt = &win_gui_logpolicy_vt;
-    wgs->termwin.vt = &windows_termwin_vt;
-
-    wgs->caret_x = wgs->caret_y = -1;
-    wgs->busy_status = BUSY_NOT;
-
-    wgs->conf = conf_new();
+#ifdef FIRETTY
+    WinGuiSeat *wgs = ft_new_seat(conf_new());
+#else
+    WinGuiSeat *wgs = new_seat(conf_new());
+#endif
 
     /*
      * Initialize COM.
@@ -515,274 +625,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
      */
     gui_term_process_cmdline(wgs->conf, cmdline);
 
-    memset(&wgs->ucsdata, 0, sizeof(wgs->ucsdata));
-
-    conf_cache_data(wgs);
-
-    /*
-     * Guess some defaults for the window size. This all gets
-     * updated later, so we don't really care too much. However, we
-     * do want the font width/height guesses to correspond to a
-     * large font rather than a small one...
-     */
-
-    wgs->font_width = 10;
-    wgs->font_height = 20;
-    wgs->extra_width = 25;
-    wgs->extra_height = 28;
-    guess_width = wgs->extra_width + wgs->font_width * conf_get_int(
-        wgs->conf, CONF_width);
-    guess_height = wgs->extra_height + wgs->font_height * conf_get_int(
-        wgs->conf, CONF_height);
-    {
-        RECT r;
-        get_fullscreen_rect(wgs, &r);
-        if (guess_width > r.right - r.left)
-            guess_width = r.right - r.left;
-        if (guess_height > r.bottom - r.top)
-            guess_height = r.bottom - r.top;
-    }
-
-    {
-        int winmode = WS_OVERLAPPEDWINDOW | WS_VSCROLL;
-        int exwinmode = 0;
-        const struct BackendVtable *vt =
-            backend_vt_from_proto(be_default_protocol);
-        bool resize_forbidden = false;
-        if (vt && vt->flags & BACKEND_RESIZE_FORBIDDEN)
-            resize_forbidden = true;
-        wchar_t *uappname = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
-        wgs->window_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
-        wgs->icon_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
-        if (!conf_get_bool(wgs->conf, CONF_scrollbar))
-            winmode &= ~(WS_VSCROLL);
-        if (conf_get_int(wgs->conf, CONF_resize_action) == RESIZE_DISABLED ||
-            resize_forbidden)
-            winmode &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
-        if (conf_get_bool(wgs->conf, CONF_alwaysontop))
-            exwinmode |= WS_EX_TOPMOST;
-        if (conf_get_bool(wgs->conf, CONF_sunken_edge))
-            exwinmode |= WS_EX_CLIENTEDGE;
-
-#ifdef TEST_ANSI_WINDOW
-        /* For developer testing of ANSI window support, pretend
-         * CreateWindowExW failed */
-        wgs->term_hwnd = NULL;
-        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+#ifdef FIRETTY
+    wgs->initial_tab = true;
+    cleanup_exit(ft_run(wgs, show));
+    return 0;
 #else
-        unicode_window = true;
-        sw_PeekMessage = PeekMessageW;
-        sw_DispatchMessage = DispatchMessageW;
-        sw_DefWindowProc = DefWindowProcW;
-        wgs->term_hwnd = CreateWindowExW(
-            exwinmode, terminal_window_class_w(), uappname,
-            winmode, CW_USEDEFAULT, CW_USEDEFAULT,
-            guess_width, guess_height, NULL, NULL, inst, NULL);
-#endif
-
-#if defined LEGACY_WINDOWS || defined TEST_ANSI_WINDOW
-        if (!wgs->term_hwnd && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED) {
-            /* Fall back to an ANSI window, swapping in all the ANSI
-             * window message handling functions */
-            unicode_window = false;
-            sw_PeekMessage = PeekMessageA;
-            sw_DispatchMessage = DispatchMessageA;
-            sw_DefWindowProc = DefWindowProcA;
-            wgs->term_hwnd = CreateWindowExA(
-                exwinmode, terminal_window_class_a(), appname,
-                winmode, CW_USEDEFAULT, CW_USEDEFAULT,
-                guess_width, guess_height, NULL, NULL, inst, NULL);
-        }
-#endif
-
-        if (!wgs->term_hwnd) {
-            modalfatalbox("Unable to create terminal window: %s",
-                          win_strerror(GetLastError()));
-        }
-        memset(&wgs->dpi_info, 0, sizeof(struct _dpi_info));
-        init_dpi_info(wgs);
-        sfree(uappname);
-    }
-
-    SetWindowLongPtr(wgs->term_hwnd, GWLP_USERDATA, (LONG_PTR)wgs);
-
-    /*
-     * Initialise the fonts, simultaneously correcting the guesses
-     * for font_{width,height}.
-     */
-    init_fonts(wgs, 0, 0);
-
-    /*
-     * Prepare a logical palette.
-     */
-    init_palette(wgs);
-
-    /*
-     * Initialise the terminal. (We have to do this _after_
-     * creating the window, since the terminal is the first thing
-     * which will call schedule_timer(), which will in turn call
-     * timer_change_notify() which will expect hwnd to exist.)
-     */
-    wgs->term = term_init(wgs->conf, &wgs->ucsdata, &wgs->termwin);
-    setup_clipboards(wgs->term, wgs->conf);
-    wgs->logctx = log_init(&wgs->logpolicy, wgs->conf);
-    term_provide_logctx(wgs->term, wgs->logctx);
-    term_size(wgs->term, conf_get_int(wgs->conf, CONF_height),
-              conf_get_int(wgs->conf, CONF_width),
-              conf_get_int(wgs->conf, CONF_savelines));
-
-    /*
-     * Correct the guesses for extra_{width,height}.
-     */
-    {
-        RECT cr, wr;
-        GetWindowRect(wgs->term_hwnd, &wr);
-        GetClientRect(wgs->term_hwnd, &cr);
-        wgs->offset_width = wgs->offset_height =
-            conf_get_int(wgs->conf, CONF_window_border);
-        wgs->extra_width =
-            wr.right - wr.left - cr.right + cr.left + wgs->offset_width*2;
-        wgs->extra_height =
-            wr.bottom - wr.top - cr.bottom + cr.top +wgs->offset_height*2;
-    }
-
-    /*
-     * Compute what size we _really_ want the window to be.
-     */
-    guess_width = wgs->extra_width + wgs->font_width * wgs->term->cols;
-    guess_height = wgs->extra_height + wgs->font_height * wgs->term->rows;
-
-    /*
-     * Resize the window to that size, also repositioning it if it's extended
-     * off the edge of a monitor.
-     */
-    {
-        /* Find the previous coordinates of the window */
-        RECT winr;
-        GetWindowRect(wgs->term_hwnd, &winr);
-
-        int x = winr.left;
-        int y = winr.top;
-
-        /* Adjust them if necessary */
-        RECT war;
-        if (get_workingarea_rect(wgs, &war)) {
-            /*
-             * Try to ensure the window is entirely within the monitor's
-             * working area, by adjusting its position if not.
-             *
-             * We first move it left, if it overlaps off the right side. Then
-             * we move it right if it overlaps off the left side. This means
-             * that if it's wider than the working area (so that some overlap
-             * is unavoidable), we prefer to get its left edge in bounds than
-             * its right edge. Similarly, we do the y checks in the same
-             * order, privileging the top edge over the bottom.
-             */
-            if (x + guess_width > war.right)
-                x = war.right - guess_width;
-            if (x < war.left)
-                x = war.left;
-            if (y + guess_height > war.bottom)
-                y = war.bottom - guess_height;
-            if (y < war.top)
-                y = war.top;
-        }
-
-        /* And set the window to the final size and position we've chosen */
-        SetWindowPos(wgs->term_hwnd, NULL, x, y, guess_width, guess_height,
-                    SWP_NOREDRAW | SWP_NOZORDER);
-    }
-
-    /*
-     * Set up a caret bitmap, with no content.
-     */
-    {
-        char *bits;
-        int size = (wgs->font_width + 15) / 16 * 2 * wgs->font_height;
-        bits = snewn(size, char);
-        memset(bits, 0, size);
-        wgs->caretbm = CreateBitmap(wgs->font_width, wgs->font_height,
-                                    1, 1, bits);
-        sfree(bits);
-    }
-    CreateCaret(wgs->term_hwnd, wgs->caretbm,
-                wgs->font_width, wgs->font_height);
-
-    /*
-     * Initialise the scroll bar.
-     */
-    {
-        SCROLLINFO si;
-
-        si.cbSize = sizeof(si);
-        si.fMask = SIF_ALL | SIF_DISABLENOSCROLL;
-        si.nMin = 0;
-        si.nMax = wgs->term->rows - 1;
-        si.nPage = wgs->term->rows;
-        si.nPos = 0;
-        SetScrollInfo(wgs->term_hwnd, SB_VERT, &si, false);
-    }
-
-    /*
-     * Prepare the mouse handler.
-     */
-    wgs->lastact = MA_NOTHING;
-    wgs->lastbtn = MBT_NOTHING;
-    wgs->dbltime = GetDoubleClickTime();
-
-    /*
-     * Set up the session-control options on the system menu.
-     */
-    {
-        HMENU m;
-        int j;
-        char *str;
-
-        wgs->popup_menus[SYSMENU].menu = GetSystemMenu(wgs->term_hwnd, false);
-        wgs->popup_menus[CTXMENU].menu = CreatePopupMenu();
-
-        for (j = 0; j < lenof(wgs->popup_menus); j++) {
-            m = wgs->popup_menus[j].menu;
-            AppendMenu(m, MF_ENABLED, IDM_COPY, "&Copy");
-            AppendMenu(m, MF_ENABLED, IDM_PASTE, "&Paste");
-        }
-
-        wgs->savedsess_menu = CreateMenu();
-        get_sesslist(&sesslist, true);
-        update_savedsess_menu(wgs);
-
-        for (j = 0; j < lenof(wgs->popup_menus); j++) {
-            m = wgs->popup_menus[j].menu;
-
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_NEWSESS, "Ne&w Session...");
-            AppendMenu(m, MF_ENABLED, IDM_DUPSESS, "&Duplicate Session");
-            AppendMenu(m, MF_POPUP | MF_ENABLED, (UINT_PTR)wgs->savedsess_menu,
-                       "Sa&ved Sessions");
-            AppendMenu(m, MF_ENABLED, IDM_RECONF, "Chan&ge Settings...");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_COPYALL, "C&opy All to Clipboard");
-            AppendMenu(m, MF_ENABLED, IDM_CLRSB, "C&lear Scrollback");
-            AppendMenu(m, MF_ENABLED, IDM_RESET, "Rese&t Terminal");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, (conf_get_int(wgs->conf, CONF_resize_action)
-                           == RESIZE_DISABLED) ? MF_GRAYED : MF_ENABLED,
-                       IDM_FULLSCREEN, "&Full Screen");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            if (has_help())
-                AppendMenu(m, MF_ENABLED, IDM_HELP, "&Help");
-            str = dupprintf("&About %s", appname);
-            AppendMenu(m, MF_ENABLED, IDM_ABOUT, str);
-            sfree(str);
-        }
-    }
-
-    if (restricted_acl()) {
-        lp_eventlog(&wgs->logpolicy, "Running with restricted process ACL");
-    }
-
+    setup_terminal(wgs, inst);
     winselgui_set_hwnd(wgs->term_hwnd);
     start_backend(wgs);
 
@@ -878,17 +726,411 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
   finished:
     cleanup_exit(msg.wParam);          /* this doesn't return... */
     return msg.wParam;                 /* ... but optimiser doesn't know */
+#endif
+}
+
+#ifdef FIRETTY
+bool ft_create_view(WinGuiSeat *wgs)
+#else
+static void setup_terminal(WinGuiSeat *wgs, HINSTANCE inst)
+#endif
+{
+#ifndef FIRETTY
+    int guess_width, guess_height;
+#endif
+    memset(&wgs->ucsdata, 0, sizeof(wgs->ucsdata));
+
+    conf_cache_data(wgs);
+
+#ifdef FIRETTY
+    unicode_window = true;
+    sw_DefWindowProc = DefWindowProcW;
+    wgs->window_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
+    wgs->icon_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
+    DWORD style = WS_CHILD | WS_CLIPSIBLINGS;
+    if (conf_get_bool(wgs->conf, CONF_scrollbar))
+        style |= WS_VSCROLL;
+    wgs->term_hwnd = CreateWindowExW(
+        conf_get_bool(wgs->conf, CONF_sunken_edge) ? WS_EX_CLIENTEDGE : 0,
+        terminal_window_class_w(), wgs->window_name, style,
+        0, 0, 320, 240, ft_frame_hwnd(), NULL, hinst, NULL);
+    if (!wgs->term_hwnd)
+        return false;
+    wgs->input_context = ImmCreateContext();
+    if (wgs->input_context)
+        ImmAssociateContext(wgs->term_hwnd, wgs->input_context);
+    init_dpi_info(wgs);
+#else
+    /*
+     * Guess some defaults for the window size. This all gets
+     * updated later, so we don't really care too much. However, we
+     * do want the font width/height guesses to correspond to a
+     * large font rather than a small one...
+     */
+
+    wgs->font_width = 10;
+    wgs->font_height = 20;
+    wgs->extra_width = 25;
+    wgs->extra_height = 28;
+    guess_width = wgs->extra_width + wgs->font_width * conf_get_int(
+        wgs->conf, CONF_width);
+    guess_height = wgs->extra_height + wgs->font_height * conf_get_int(
+        wgs->conf, CONF_height);
+    {
+        RECT r;
+        get_fullscreen_rect(wgs, &r);
+        if (guess_width > r.right - r.left)
+            guess_width = r.right - r.left;
+        if (guess_height > r.bottom - r.top)
+            guess_height = r.bottom - r.top;
+    }
+
+    {
+        int winmode = WS_OVERLAPPEDWINDOW | WS_VSCROLL;
+        int exwinmode = 0;
+        const struct BackendVtable *vt =
+            backend_vt_from_proto(be_default_protocol);
+        bool resize_forbidden = false;
+        if (vt && vt->flags & BACKEND_RESIZE_FORBIDDEN)
+            resize_forbidden = true;
+        wchar_t *uappname = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
+        wgs->window_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
+        wgs->icon_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
+        if (!conf_get_bool(wgs->conf, CONF_scrollbar))
+            winmode &= ~(WS_VSCROLL);
+        if (conf_get_int(wgs->conf, CONF_resize_action) == RESIZE_DISABLED ||
+            resize_forbidden)
+            winmode &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+        if (conf_get_bool(wgs->conf, CONF_alwaysontop))
+            exwinmode |= WS_EX_TOPMOST;
+        if (conf_get_bool(wgs->conf, CONF_sunken_edge))
+            exwinmode |= WS_EX_CLIENTEDGE;
+
+#ifdef TEST_ANSI_WINDOW
+        /* For developer testing of ANSI window support, pretend
+         * CreateWindowExW failed */
+        wgs->term_hwnd = NULL;
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+#else
+        unicode_window = true;
+        sw_PeekMessage = PeekMessageW;
+        sw_DispatchMessage = DispatchMessageW;
+        sw_DefWindowProc = DefWindowProcW;
+        wgs->term_hwnd = CreateWindowExW(
+            exwinmode, terminal_window_class_w(), uappname,
+            winmode, CW_USEDEFAULT, CW_USEDEFAULT,
+            guess_width, guess_height, NULL, NULL, inst, NULL);
+#endif
+
+#if defined LEGACY_WINDOWS || defined TEST_ANSI_WINDOW
+        if (!wgs->term_hwnd && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED) {
+            /* Fall back to an ANSI window, swapping in all the ANSI
+             * window message handling functions */
+            unicode_window = false;
+            sw_PeekMessage = PeekMessageA;
+            sw_DispatchMessage = DispatchMessageA;
+            sw_DefWindowProc = DefWindowProcA;
+            wgs->term_hwnd = CreateWindowExA(
+                exwinmode, terminal_window_class_a(), appname,
+                winmode, CW_USEDEFAULT, CW_USEDEFAULT,
+                guess_width, guess_height, NULL, NULL, inst, NULL);
+        }
+#endif
+
+        if (!wgs->term_hwnd) {
+            modalfatalbox("Unable to create terminal window: %s",
+                          win_strerror(GetLastError()));
+        }
+        memset(&wgs->dpi_info, 0, sizeof(struct _dpi_info));
+        init_dpi_info(wgs);
+        sfree(uappname);
+    }
+#endif
+
+    SetWindowLongPtr(wgs->term_hwnd, GWLP_USERDATA, (LONG_PTR)wgs);
+
+    /*
+     * Initialise the fonts, simultaneously correcting the guesses
+     * for font_{width,height}.
+     */
+    init_fonts(wgs, 0, 0);
+
+    /*
+     * Prepare a logical palette.
+     */
+    init_palette(wgs);
+
+    /*
+     * Initialise the terminal. (We have to do this _after_
+     * creating the window, since the terminal is the first thing
+     * which will call schedule_timer(), which will in turn call
+     * timer_change_notify() which will expect hwnd to exist.)
+     */
+    wgs->term = term_init(wgs->conf, &wgs->ucsdata, &wgs->termwin);
+    setup_clipboards(wgs->term, wgs->conf);
+    wgs->logctx = log_init(&wgs->logpolicy, wgs->conf);
+    term_provide_logctx(wgs->term, wgs->logctx);
+    term_size(wgs->term, conf_get_int(wgs->conf, CONF_height),
+              conf_get_int(wgs->conf, CONF_width),
+              conf_get_int(wgs->conf, CONF_savelines));
+
+    /*
+     * Correct the guesses for extra_{width,height}.
+     */
+    {
+        RECT cr, wr;
+        GetWindowRect(wgs->term_hwnd, &wr);
+        GetClientRect(wgs->term_hwnd, &cr);
+        wgs->offset_width = wgs->offset_height =
+            conf_get_int(wgs->conf, CONF_window_border);
+        wgs->extra_width =
+            wr.right - wr.left - cr.right + cr.left + wgs->offset_width*2;
+        wgs->extra_height =
+            wr.bottom - wr.top - cr.bottom + cr.top +wgs->offset_height*2;
+    }
+
+#ifndef FIRETTY
+    /*
+     * Compute what size we _really_ want the window to be.
+     */
+    guess_width = wgs->extra_width + wgs->font_width * wgs->term->cols;
+    guess_height = wgs->extra_height + wgs->font_height * wgs->term->rows;
+
+    /*
+     * Resize the window to that size, also repositioning it if it's extended
+     * off the edge of a monitor.
+     */
+    {
+        /* Find the previous coordinates of the window */
+        RECT winr;
+        GetWindowRect(wgs->term_hwnd, &winr);
+
+        int x = winr.left;
+        int y = winr.top;
+
+        /* Adjust them if necessary */
+        RECT war;
+        if (get_workingarea_rect(wgs, &war)) {
+            /*
+             * Try to ensure the window is entirely within the monitor's
+             * working area, by adjusting its position if not.
+             *
+             * We first move it left, if it overlaps off the right side. Then
+             * we move it right if it overlaps off the left side. This means
+             * that if it's wider than the working area (so that some overlap
+             * is unavoidable), we prefer to get its left edge in bounds than
+             * its right edge. Similarly, we do the y checks in the same
+             * order, privileging the top edge over the bottom.
+             */
+            if (x + guess_width > war.right)
+                x = war.right - guess_width;
+            if (x < war.left)
+                x = war.left;
+            if (y + guess_height > war.bottom)
+                y = war.bottom - guess_height;
+            if (y < war.top)
+                y = war.top;
+        }
+
+        /* And set the window to the final size and position we've chosen */
+        SetWindowPos(wgs->term_hwnd, NULL, x, y, guess_width, guess_height,
+                    SWP_NOREDRAW | SWP_NOZORDER);
+    }
+#endif
+
+#ifndef FIRETTY
+    make_caret_bitmap(wgs);
+    CreateCaret(wgs->term_hwnd, wgs->caretbm,
+                wgs->font_width, wgs->font_height);
+#endif
+
+    /*
+     * Initialise the scroll bar.
+     */
+    {
+        SCROLLINFO si;
+
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_ALL | SIF_DISABLENOSCROLL;
+        si.nMin = 0;
+        si.nMax = wgs->term->rows - 1;
+        si.nPage = wgs->term->rows;
+        si.nPos = 0;
+        SetScrollInfo(wgs->term_hwnd, SB_VERT, &si, false);
+    }
+
+    /*
+     * Prepare the mouse handler.
+     */
+    wgs->lastact = MA_NOTHING;
+    wgs->lastbtn = MBT_NOTHING;
+    wgs->dbltime = GetDoubleClickTime();
+
+    /*
+     * Set up the session-control options on the system menu.
+     */
+    {
+        HMENU m;
+        int j;
+        char *str;
+
+#ifndef FIRETTY
+        wgs->popup_menus[SYSMENU].menu = GetSystemMenu(wgs->term_hwnd, false);
+#endif
+        wgs->popup_menus[CTXMENU].menu = CreatePopupMenu();
+
+        for (j = 0; j < lenof(wgs->popup_menus); j++) {
+            m = wgs->popup_menus[j].menu;
+            AppendMenu(m, MF_ENABLED, IDM_COPY, "&Copy");
+            AppendMenu(m, MF_ENABLED, IDM_PASTE, "&Paste");
+        }
+
+        wgs->savedsess_menu = CreateMenu();
+        get_sesslist(&saved_sessions(wgs), true);
+        update_savedsess_menu(wgs);
+
+        for (j = 0; j < lenof(wgs->popup_menus); j++) {
+            m = wgs->popup_menus[j].menu;
+
+            AppendMenu(m, MF_SEPARATOR, 0, 0);
+            AppendMenu(m, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
+            AppendMenu(m, MF_SEPARATOR, 0, 0);
+            AppendMenu(m, MF_ENABLED, IDM_NEWSESS, "Ne&w Session...");
+            AppendMenu(m, MF_ENABLED, IDM_DUPSESS, "&Duplicate Session");
+            AppendMenu(m, MF_POPUP | MF_ENABLED, (UINT_PTR)wgs->savedsess_menu,
+                       "Sa&ved Sessions");
+            AppendMenu(m, MF_ENABLED, IDM_RECONF, "Chan&ge Settings...");
+            AppendMenu(m, MF_SEPARATOR, 0, 0);
+            AppendMenu(m, MF_ENABLED, IDM_COPYALL, "C&opy All to Clipboard");
+            AppendMenu(m, MF_ENABLED, IDM_CLRSB, "C&lear Scrollback");
+            AppendMenu(m, MF_ENABLED, IDM_RESET, "Rese&t Terminal");
+            AppendMenu(m, MF_SEPARATOR, 0, 0);
+            AppendMenu(m, (conf_get_int(wgs->conf, CONF_resize_action)
+                           == RESIZE_DISABLED) ? MF_GRAYED : MF_ENABLED,
+                       IDM_FULLSCREEN, "&Full Screen");
+            AppendMenu(m, MF_SEPARATOR, 0, 0);
+            if (has_help())
+                AppendMenu(m, MF_ENABLED, IDM_HELP, "&Help");
+            str = dupprintf("&About %s", appname);
+            AppendMenu(m, MF_ENABLED, IDM_ABOUT, str);
+            sfree(str);
+        }
+    }
+
+    if (restricted_acl()) {
+        lp_eventlog(&wgs->logpolicy, "Running with restricted process ACL");
+    }
+
+#ifdef FIRETTY
+    set_input_locale(wgs, GetKeyboardLayout(0));
+    return true;
+#endif
 }
 
 static void wgs_cleanup(WinGuiSeat *wgs)
 {
     deinit_fonts(wgs);
+#ifdef FIRETTY
+    /* Also runs when the initial dialog is cancelled before ft_run. */
+    sfree(wgs->profile_name);
+#endif
     sfree(wgs->logpal);
     if (wgs->pal)
         DeleteObject(wgs->pal);
     wgs_unlink(wgs);
     sfree(wgs);
 }
+#ifdef FIRETTY
+
+void ft_connect(WinGuiSeat *wgs)
+{
+    start_backend(wgs);
+}
+
+void ft_set_focus(WinGuiSeat *wgs)
+{
+    set_input_locale(wgs, GetKeyboardLayout(0));
+    update_mouse_pointer(wgs);
+    SetFocus(wgs->term_hwnd);
+}
+
+void ft_disconnect(WinGuiSeat *wgs)
+{
+    ft_dialogs_cancel(wgs, false);
+    close_session(wgs);
+    term_nopaste(wgs->term);
+    delete_callbacks_for_context(wgs);
+    expire_timer_context(wgs);
+    wgs->flashing = false;
+    wgs->pending_surrogate = 0;
+    wgs->compose_state = 0;
+    wgs->alt_numberpad_accumulator = 0;
+}
+
+void ft_free_view(WinGuiSeat *wgs)
+{
+    ft_dialogs_cancel(wgs, true);
+    if (wgs->term_hwnd) {
+        if (wgs->input_context) {
+            ImmAssociateContext(wgs->term_hwnd, NULL);
+            ImmDestroyContext(wgs->input_context);
+        }
+        SetWindowLongPtr(wgs->term_hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(wgs->term_hwnd);
+    }
+    if (wgs->term)
+        term_free(wgs->term);
+    if (wgs->logctx)
+        log_free(wgs->logctx);
+    if (wgs->popup_menus[CTXMENU].menu)
+        DestroyMenu(wgs->popup_menus[CTXMENU].menu);
+    if (wgs->saved.sessions)
+        get_sesslist(&wgs->saved, false);
+    if (wgs->caretbm)
+        DeleteObject(wgs->caretbm);
+    if (wgs->initial_tab)
+        cmdline_cleanup();
+    conf_free(wgs->conf);
+    sfree(wgs->window_name);
+    sfree(wgs->icon_name);
+    wgs_cleanup(wgs);
+}
+
+void ft_startup_profile(Conf *conf, const char *name, bool from_cmdline)
+{
+    /* Command line and initial Configuration both run before the first
+     * tab is created. Keep display metadata out of PuTTY's saved Conf. */
+    for (struct WinGuiSeatListNode *n = wgslisthead.next;
+         n != &wgslisthead; n = n->next) {
+        WinGuiSeat *wgs = container_of(n, WinGuiSeat, wgslistnode);
+        if (wgs->conf == conf && !wgs->tab_id) {
+            sfree(wgs->profile_name);
+            wgs->profile_name = NULL;
+            if (!name || ft_is_default(name))
+                return;
+            if (from_cmdline) {
+                /* -load consumes even a missing profile, and Windows
+                 * accepts case variants. Use only a matching saved name,
+                 * spelled as in the tree. Never match on destination. */
+                struct sesslist list;
+                get_sesslist(&list, true);
+                for (int i = 1; i < list.nsessions; i++) {
+                    if (ft_session_equal(list.sessions[i], name)) {
+                        wgs->profile_name = dup_mb_to_wc(
+                            CP_ACP, list.sessions[i]);
+                        break;
+                    }
+                }
+                get_sesslist(&list, false);
+            } else {
+                wgs->profile_name = dup_mb_to_wc(CP_ACP, name);
+            }
+            return;
+        }
+    }
+}
+
+#endif
 
 char *handle_restrict_acl_cmdline_prefix(char *p)
 {
@@ -934,6 +1176,10 @@ bool handle_special_sessionname_cmdline(char *p, Conf *conf)
 
     char *dup = mkstr(sessionname);
     bool loaded = do_defaults(dup, conf);
+#ifdef FIRETTY
+    if (loaded)
+        ft_startup_profile(conf, dup, true);
+#endif
     sfree(dup);
 
     return loaded;
@@ -985,7 +1231,7 @@ static void setup_clipboards(Terminal *term, Conf *conf)
 
     switch (conf_get_int(conf, CONF_mousepaste)) {
       case CLIPUI_IMPLICIT:
-        term->mouse_paste_clipboard = CLIP_LOCAL;
+        term->mouse_paste_clipboard = LOCAL_PASTE;
         break;
       case CLIPUI_EXPLICIT:
         term->mouse_paste_clipboard = CLIP_SYSTEM;
@@ -1029,13 +1275,13 @@ static void update_savedsess_menu(WinGuiSeat *wgs)
     while (DeleteMenu(wgs->savedsess_menu, 0, MF_BYPOSITION)) ;
     /* skip sesslist.sessions[0] == Default Settings */
     for (i = 1;
-         i < ((sesslist.nsessions <= MENU_SAVED_MAX+1) ? sesslist.nsessions
+         i < ((saved_sessions(wgs).nsessions <= MENU_SAVED_MAX+1) ? saved_sessions(wgs).nsessions
                                                        : MENU_SAVED_MAX+1);
          i++)
         AppendMenu(wgs->savedsess_menu, MF_ENABLED,
                    IDM_SAVED_MIN + (i-1)*MENU_SAVED_STEP,
-                   sesslist.sessions[i]);
-    if (sesslist.nsessions <= 1)
+                   saved_sessions(wgs).sessions[i]);
+    if (saved_sessions(wgs).nsessions <= 1)
         AppendMenu(wgs->savedsess_menu, MF_GRAYED, IDM_SAVED_MIN,
                    "(No sessions)");
 }
@@ -1114,6 +1360,10 @@ static void win_seat_update_specials_menu(Seat *seat)
 
 static void update_mouse_pointer(WinGuiSeat *wgs)
 {
+#ifdef FIRETTY
+    if (!ft_active(wgs))
+        return;
+#endif
     LPTSTR curstype = NULL;
     bool force_visible = false;
     static bool forced_visible = false;
@@ -1177,6 +1427,13 @@ static void win_seat_connection_fatal(Seat *seat, const char *msg)
 {
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
     char *title = dupprintf("%s Fatal Error", appname);
+#ifdef FIRETTY
+    if (!wgs->stopping && !wgs->closing) {
+        ft_notice(wgs, title, msg, MB_ICONERROR);
+        ft_fatal_stop(wgs);
+    }
+    sfree(title);
+#else
     show_mouseptr(wgs, true);
     MessageBox(wgs->term_hwnd, msg, title, MB_ICONERROR | MB_OK);
     sfree(title);
@@ -1186,6 +1443,7 @@ static void win_seat_connection_fatal(Seat *seat, const char *msg)
     else {
         queue_toplevel_callback(close_session, wgs);
     }
+#endif
 }
 
 /*
@@ -1195,19 +1453,27 @@ static void win_seat_nonfatal(Seat *seat, const char *msg)
 {
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
     char *title = dupprintf("%s Error", appname);
+#ifdef FIRETTY
+    ft_notice(wgs, title, msg, MB_ICONERROR);
+#else
     show_mouseptr(wgs, true);
     MessageBox(wgs->term_hwnd, msg, title, MB_ICONERROR | MB_OK);
+#endif
     sfree(title);
 }
 
 static HWND find_window_for_msgbox(void)
 {
+#ifdef FIRETTY
+    return ft_frame_hwnd();
+#else
     if (wgslisthead.next != &wgslisthead) {
         WinGuiSeat *wgs = container_of(
             wgslisthead.next, WinGuiSeat, wgslistnode);
         return wgs->term_hwnd;
     }
     return NULL;
+#endif
 }
 
 /*
@@ -1597,10 +1863,10 @@ static void init_fonts(WinGuiSeat *wgs, int pick_width, int pick_height)
 
     ReleaseDC(wgs->term_hwnd, hdc);
 
-    if (trust_icon != INVALID_HANDLE_VALUE) {
-        DestroyIcon(trust_icon);
+    if (trust_mark(wgs) != INVALID_HANDLE_VALUE) {
+        DestroyIcon(trust_mark(wgs));
     }
-    trust_icon = LoadImage(hinst, MAKEINTRESOURCE(IDI_MAINICON),
+    trust_mark(wgs) = LoadImage(hinst, MAKEINTRESOURCE(IDI_MAINICON),
                            IMAGE_ICON, wgs->font_width*2, wgs->font_height,
                            LR_DEFAULTCOLOR);
 
@@ -1621,6 +1887,20 @@ static void init_fonts(WinGuiSeat *wgs, int pick_width, int pick_height)
     wgs->fontflag[2] = true;
 
     init_ucs(wgs->conf, &wgs->ucsdata);
+#ifdef FIRETTY
+    bool focused = GetFocus() == wgs->term_hwnd;
+    if (focused)
+        DestroyCaret();
+    if (wgs->caretbm)
+        DeleteObject(wgs->caretbm);
+    make_caret_bitmap(wgs);
+    if (focused) {
+        CreateCaret(wgs->term_hwnd, wgs->caretbm,
+                    wgs->font_width, wgs->font_height);
+        ShowCaret(wgs->term_hwnd);
+        wgs->caret_x = wgs->caret_y = -1;
+    }
+#endif
 }
 
 static void another_font(WinGuiSeat *wgs, int fontno)
@@ -1687,10 +1967,10 @@ static void deinit_fonts(WinGuiSeat *wgs)
         wgs->fontflag[i] = false;
     }
 
-    if (trust_icon != INVALID_HANDLE_VALUE) {
-        DestroyIcon(trust_icon);
+    if (trust_mark(wgs) != INVALID_HANDLE_VALUE) {
+        DestroyIcon(trust_mark(wgs));
     }
-    trust_icon = INVALID_HANDLE_VALUE;
+    trust_mark(wgs) = INVALID_HANDLE_VALUE;
 }
 
 static void wintw_request_resize(TermWin *tw, int w, int h)
@@ -1704,12 +1984,18 @@ static void wintw_request_resize(TermWin *tw, int w, int h)
     /* Suppress server-originated resizing attempts if local resizing
      * is disabled entirely, or if it's supposed to change
      * rows/columns but the window is maximised. */
+#ifdef FIRETTY
+    deny_resize = !ft_active(wgs) || resize_action == RESIZE_DISABLED ||
+        (resize_action == RESIZE_TERM && IsZoomed(ft_frame_hwnd()));
+    vt = backend_vt_from_proto(conf_get_int(wgs->conf, CONF_protocol));
+#else
     if (resize_action == RESIZE_DISABLED
         || (resize_action == RESIZE_TERM && IsZoomed(wgs->term_hwnd))) {
         deny_resize = true;
     }
 
     vt = backend_vt_from_proto(be_default_protocol);
+#endif
     if (vt && vt->flags & BACKEND_RESIZE_FORBIDDEN)
         deny_resize = true;
     if (h == wgs->term->rows && w == wgs->term->cols) deny_resize = true;
@@ -1739,6 +2025,14 @@ static void wintw_request_resize(TermWin *tw, int w, int h)
         }
     }
 
+#ifdef FIRETTY
+    if (resize_action != RESIZE_FONT && !IsZoomed(ft_frame_hwnd())) {
+        ft_resize_frame(wgs, w, h);
+    } else {
+        term_size(wgs->term, h, w, conf_get_int(wgs->conf, CONF_savelines));
+        ft_fit_view(wgs, false);
+    }
+#else
     if (resize_action != RESIZE_FONT && !IsZoomed(wgs->term_hwnd)) {
         width = wgs->extra_width + wgs->font_width * w;
         height = wgs->extra_height + wgs->font_height * h;
@@ -1755,6 +2049,7 @@ static void wintw_request_resize(TermWin *tw, int w, int h)
         term_size(wgs->term, h, w, conf_get_int(wgs->conf, CONF_savelines));
         reset_window(wgs, 0);
     }
+#endif
 
     term_resize_request_completed(wgs->term);
     InvalidateRect(wgs->term_hwnd, NULL, true);
@@ -1779,6 +2074,7 @@ static void recompute_window_offset(WinGuiSeat *wgs)
     }
 }
 
+#ifndef FIRETTY
 static void reset_window(WinGuiSeat *wgs, int reinit)
 {
     /*
@@ -2008,6 +2304,7 @@ static void reset_window(WinGuiSeat *wgs, int reinit)
         InvalidateRect(wgs->term_hwnd, NULL, true);
     }
 }
+#endif
 
 static void set_input_locale(WinGuiSeat *wgs, HKL kl)
 {
@@ -2065,6 +2362,11 @@ static Mouse_Button translate_button(WinGuiSeat *wgs, Mouse_Button button)
 
 static void show_mouseptr(WinGuiSeat *wgs, bool show)
 {
+#ifdef FIRETTY
+    if (wgs && !ft_active(wgs) && !(show && wgs->closing &&
+                                     wgs->term->has_focus))
+        return;
+#endif
     /* NB that the counter in ShowCursor() is also frobbed by
      * update_mouse_pointer() */
     static bool cursor_visible = true;
@@ -2103,11 +2405,23 @@ static void exit_callback(void *vctx)
     WinGuiSeat *wgs = (WinGuiSeat *)vctx;
     int exitcode, close_on_exit;
 
+#ifdef FIRETTY
+    if (wgs->stopping || wgs->closing || !wgs->backend)
+        return;
+#endif
     if (!wgs->session_closed &&
         (exitcode = backend_exitcode(wgs->backend)) >= 0) {
         close_on_exit = conf_get_int(wgs->conf, CONF_close_on_exit);
         /* Abnormal exits will already have set session_closed and taken
          * appropriate action. */
+#ifdef FIRETTY
+        bool remove = close_on_exit == FORCE_ON ||
+            (close_on_exit == AUTO && exitcode != INT_MAX);
+        if (!remove && exitcode != INT_MAX)
+            ft_notice(wgs, appname, "Connection closed by remote host",
+                      MB_ICONINFORMATION);
+        ft_stop(wgs, remove);
+#else
         if (close_on_exit == FORCE_ON ||
             (close_on_exit == AUTO && exitcode != INT_MAX)) {
             PostQuitMessage(0);
@@ -2123,6 +2437,7 @@ static void exit_callback(void *vctx)
                            appname, MB_OK | MB_ICONINFORMATION);
             }
         }
+#endif
     }
 }
 
@@ -2194,6 +2509,90 @@ static void wm_size_resize_term(WinGuiSeat *wgs, LPARAM lParam)
     conf_set_int(wgs->conf, CONF_width, w);
 }
 
+#ifdef FIRETTY
+/* A hidden session keeps its last grid. Only lay out non-empty clients. */
+void ft_fit_view(WinGuiSeat *wgs, bool reload_fonts)
+{
+    RECT cr, wr;
+    int border = conf_get_int(wgs->conf, CONF_window_border);
+    int action = conf_get_int(wgs->conf, CONF_resize_action);
+    bool zoom = IsZoomed(ft_frame_hwnd()) || ft_fullscreen();
+    /* A maximised RESIZE_EITHER view uses a temporary fitted font.
+     * Restore the configured font before deriving the unzoomed grid.
+     * Hidden views make the same transition when next selected. */
+    if (reload_fonts || (wgs->was_zoomed && !zoom)) {
+        deinit_fonts(wgs);
+        init_fonts(wgs, 0, 0);
+        wgs->was_zoomed = false;
+    }
+    if (!ft_active(wgs) || IsIconic(ft_frame_hwnd()))
+        return;
+    GetClientRect(wgs->term_hwnd, &cr);
+    if (cr.right <= 2 * border || cr.bottom <= 2 * border)
+        return;
+    GetWindowRect(ft_frame_hwnd(), &wr);
+    wgs->extra_width = wr.right - wr.left - cr.right + 2 * border;
+    wgs->extra_height = wr.bottom - wr.top - cr.bottom + 2 * border;
+    wgs->was_zoomed = action == RESIZE_EITHER && zoom;
+    if (action == RESIZE_TERM ||
+        (action == RESIZE_EITHER && !is_alt_pressed() && !zoom)) {
+        int cols = (cr.right - 2*border) / wgs->font_width;
+        int rows = (cr.bottom - 2*border) / wgs->font_height;
+        if (cols != wgs->term->cols || rows != wgs->term->rows ||
+            wgs->resizing)
+            wm_size_resize_term(wgs, MAKELPARAM(cr.right, cr.bottom));
+    } else if (action != RESIZE_DISABLED) {
+        int fw = (cr.right - 2*border) / wgs->term->cols;
+        int fh = (cr.bottom - 2*border) / wgs->term->rows;
+        if (fw > 0 && fh > 0 &&
+            (fw != wgs->font_width || fh != wgs->font_height)) {
+            deinit_fonts(wgs);
+            init_fonts(wgs, fw, fh);
+        }
+    }
+    if (!wgs->resizing)
+        recompute_window_offset(wgs);
+    sys_cursor_update(wgs);
+    InvalidateRect(wgs->term_hwnd, NULL, true);
+}
+
+void ft_apply_settings(WinGuiSeat *wgs, Conf *settings)
+{
+    Conf *conf = wgs->conf, *prev = conf_copy(conf);
+    conf_copy_into(conf, settings);
+    conf_cache_data(wgs);
+    log_reconfig(wgs->logctx, conf);
+    if (wgs->ldisc) {
+        ldisc_configure(wgs->ldisc, conf);
+        ldisc_echoedit_update(wgs->ldisc);
+    }
+    if (conf_get_bool(conf, CONF_system_colour) !=
+        conf_get_bool(prev, CONF_system_colour))
+        term_notify_palette_changed(wgs->term);
+    term_reconfig(wgs->term, conf);
+    setup_clipboards(wgs->term, conf);
+    sfree(wgs->logpal);
+    wgs->logpal = NULL;
+    if (wgs->pal)
+        DeleteObject(wgs->pal);
+    wgs->pal = NULL;
+    init_palette(wgs);
+    if (wgs->backend)
+        backend_reconfig(wgs->backend, conf);
+    if (conf_get_int(conf, CONF_height) != conf_get_int(prev, CONF_height) ||
+        conf_get_int(conf, CONF_width) != conf_get_int(prev, CONF_width) ||
+        conf_get_int(conf, CONF_savelines) != conf_get_int(prev, CONF_savelines))
+        term_size(wgs->term, conf_get_int(conf, CONF_height),
+                  conf_get_int(conf, CONF_width), conf_get_int(conf, CONF_savelines));
+    conf_free(prev);
+    EnableMenuItem(wgs->popup_menus[CTXMENU].menu, IDM_FULLSCREEN,
+                   MF_BYCOMMAND | (conf_get_int(conf, CONF_resize_action)
+                                   == RESIZE_DISABLED ? MF_GRAYED : MF_ENABLED));
+    deinit_fonts(wgs);
+    init_fonts(wgs, 0, 0);
+}
+
+#endif
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                                 WPARAM wParam, LPARAM lParam)
 {
@@ -2201,9 +2600,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
     int resize_action;
     WinGuiSeat *wgs = (WinGuiSeat *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
 
+#ifdef FIRETTY
+    if (!wgs || !wgs->term)
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    if (message == WM_LBUTTONDOWN || message == WM_MBUTTONDOWN ||
+        message == WM_RBUTTONDOWN)
+        if (ft_active(wgs) && GetFocus() != hwnd)
+            SetFocus(hwnd);
+    if ((message >= WM_KEYFIRST && message <= WM_KEYLAST) ||
+        message == WM_IME_COMPOSITION || message == WM_IME_CHAR ||
+        message == WM_IME_STARTCOMPOSITION) {
+        if (!ft_active(wgs) || GetFocus() != hwnd || wgs->stopping)
+            return 0;
+    }
+#endif
     switch (message) {
       case WM_CREATE:
         break;
+#ifdef FIRETTY
+      case WM_CLOSE:
+        ft_request_close(wgs);
+        return 0;
+      case WM_DESTROY:
+        return 0;
+#else
       case WM_CLOSE: {
         char *title, *msg, *additional = NULL;
         show_mouseptr(wgs, true);
@@ -2229,12 +2649,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         show_mouseptr(wgs, true);
         PostQuitMessage(0);
         return 0;
+#endif
       case WM_INITMENUPOPUP:
         if ((HMENU)wParam == wgs->savedsess_menu) {
             /* About to pop up Saved Sessions sub-menu.
              * Refresh the session list. */
-            get_sesslist(&sesslist, false); /* free */
-            get_sesslist(&sesslist, true);
+            get_sesslist(&saved_sessions(wgs), false); /* free */
+            get_sesslist(&saved_sessions(wgs), true);
             update_savedsess_menu(wgs);
             return 0;
         }
@@ -2259,7 +2680,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             }
             break;
           case IDM_SHOWLOG:
+#ifdef FIRETTY
+            ft_showeventlog(wgs);
+#else
             showeventlog(hwnd);
+#endif
             break;
           case IDM_NEWSESS:
           case IDM_DUPSESS:
@@ -2313,8 +2738,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             } else if (wParam == IDM_SAVEDSESS) {
                 unsigned int sessno = ((lParam - IDM_SAVED_MIN)
                                        / MENU_SAVED_STEP) + 1;
-                if (sessno < (unsigned)sesslist.nsessions) {
-                    const char *session = sesslist.sessions[sessno];
+                if (sessno < (unsigned)saved_sessions(wgs).nsessions) {
+                    const char *session = saved_sessions(wgs).sessions[sessno];
                     cl = dupprintf("putty %s@%s", argprefix, session);
                     inherit_handles = false;
                 } else
@@ -2334,10 +2759,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             si.dwFlags = 0;
             si.cbReserved2 = 0;
             si.lpReserved2 = NULL;
-            CreateProcess(b, cl, NULL, NULL, inherit_handles,
-                          NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
+            if (CreateProcess(b, cl, NULL, NULL, inherit_handles,
+                              NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+#ifdef FIRETTY
+            else {
+                ft_notice(wgs, "FireTTY Error", win_strerror(GetLastError()),
+                          MB_ICONERROR);
+            }
+#endif
 
             if (filemap)
                 CloseHandle(filemap);
@@ -2345,14 +2777,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             break;
           }
           case IDM_RESTART:
+#ifdef FIRETTY
+            ft_restart(wgs);
+#else
             if (!wgs->backend) {
                 lp_eventlog(&wgs->logpolicy, "----- Session restarted -----");
                 term_pwron(wgs->term, false);
                 start_backend(wgs);
             }
+#endif
 
             break;
           case IDM_RECONF: {
+#ifdef FIRETTY
+            if (!wgs->reconfiguring && !wgs->stopping) {
+                wgs->reconfiguring = true;
+                term_pre_reconfig(wgs->term, wgs->conf);
+                ft_config_open(ft_frame_hwnd(), wgs, true);
+            }
+#else
             Conf *prev_conf;
             int init_lvl = 1;
             bool reconfig_result;
@@ -2529,6 +2972,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             reset_window(wgs, init_lvl);
 
             conf_free(prev_conf);
+#endif
             break;
           }
           case IDM_COPYALL:
@@ -2894,6 +3338,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         term_update(wgs->term);
         break;
       case WM_KILLFOCUS:
+#ifdef FIRETTY
+        wgs->pending_surrogate = 0;
+        wgs->compose_state = 0;
+        wgs->alt_numberpad_accumulator = 0;
+        if (wgs->input_context)
+            ImmNotifyIME(wgs->input_context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+#endif
         show_mouseptr(wgs, true);
         term_set_focus(wgs->term, false);
         DestroyCaret();
@@ -3018,6 +3469,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         term_notify_window_pos(wgs->term, LOWORD(lParam), HIWORD(lParam));
         sys_cursor_update(wgs);
         break;
+#ifdef FIRETTY
+      case WM_SIZE:
+      case WM_DPICHANGED:
+        /* The frame performs a single layout after moving its controls. */
+        return 0;
+#else
       case WM_SIZE:
         resize_action = conf_get_int(wgs->conf, CONF_resize_action);
         term_notify_minimised(wgs->term, wParam == SIZE_MINIMIZED);
@@ -3122,6 +3579,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         wgs->dpi_info.new_wnd_rect = *(RECT*)(lParam);
         reset_window(wgs, 3);
         return 0;
+#endif
       case WM_VSCROLL:
         switch (LOWORD(wParam)) {
           case SB_BOTTOM:
@@ -3363,11 +3821,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             if (IS_HIGH_SURROGATE(c)) {
                 wgs->pending_surrogate = c;
             } else if (IS_SURROGATE_PAIR(wgs->pending_surrogate, c)) {
+#ifdef FIRETTY
+                /* Keep a pair local to this view and this focus interval. */
+#endif
                 wchar_t pair[2];
                 pair[0] = wgs->pending_surrogate;
                 pair[1] = c;
+#ifdef FIRETTY
+                wgs->pending_surrogate = 0;
+#endif
                 term_keyinputw(wgs->term, pair, 2);
             } else if (!IS_SURROGATE(c)) {
+#ifdef FIRETTY
+                wgs->pending_surrogate = 0;
+#endif
                 term_keyinputw(wgs->term, &c, 1);
             }
         } else {
@@ -3386,9 +3853,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             term_invalidate(wgs->term);
         }
         break;
+#ifndef FIRETTY
       case WM_GOT_CLIPDATA:
         process_clipdata(wgs, (HGLOBAL)lParam, wParam);
         return 0;
+#endif
       default:
         if (message == wm_mousewheel || message == WM_MOUSEWHEEL
                                                 || message == WM_MOUSEHWHEEL) {
@@ -4049,7 +4518,7 @@ static void wintw_draw_trust_sigil(TermWin *tw, int x, int y)
     x += wgs->offset_width;
     y += wgs->offset_height;
 
-    DrawIconEx(wgs->wintw_hdc, x, y, trust_icon,
+    DrawIconEx(wgs->wintw_hdc, x, y, trust_mark(wgs),
                wgs->font_width * 2, wgs->font_height, 0, NULL, DI_NORMAL);
 }
 
@@ -4406,7 +4875,7 @@ static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
         if (wParam == VK_INSERT && shift_state == 1) {
             switch (conf_get_int(wgs->conf, CONF_ctrlshiftins)) {
               case CLIPUI_IMPLICIT:
-                term_request_paste(wgs->term, CLIP_LOCAL);
+                term_request_paste(wgs->term, LOCAL_PASTE);
                 break;
               case CLIPUI_EXPLICIT:
                 term_request_paste(wgs->term, CLIP_SYSTEM);
@@ -4432,7 +4901,7 @@ static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
         if (wParam == 'V' && shift_state == 3) {
             switch (conf_get_int(wgs->conf, CONF_ctrlshiftcv)) {
               case CLIPUI_IMPLICIT:
-                term_request_paste(wgs->term, CLIP_LOCAL);
+                term_request_paste(wgs->term, LOCAL_PASTE);
                 break;
               case CLIPUI_EXPLICIT:
                 term_request_paste(wgs->term, CLIP_SYSTEM);
@@ -4444,16 +4913,32 @@ static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
         }
         if (left_alt && wParam == VK_F4 &&
             conf_get_bool(wgs->conf, CONF_alt_f4)) {
+#ifdef FIRETTY
+            if (!(HIWORD(lParam) & KF_REPEAT))
+                PostMessage(ft_frame_hwnd(), WM_CLOSE, 0, 0);
+            return 0;
+#else
             return -1;
+#endif
         }
         if (left_alt && wParam == VK_SPACE &&
             conf_get_bool(wgs->conf, CONF_alt_space)) {
+#ifdef FIRETTY
+            SendMessage(ft_frame_hwnd(), WM_SYSCOMMAND, SC_KEYMENU, ' ');
+            return 0;
+#else
             SendMessage(wgs->term_hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0);
             return -1;
+#endif
         }
         if (left_alt && wParam == VK_RETURN &&
             conf_get_bool(wgs->conf, CONF_fullscreenonaltenter) &&
+#ifdef FIRETTY
+            (ft_fullscreen() ||
+             conf_get_int(wgs->conf, CONF_resize_action) != RESIZE_DISABLED)) {
+#else
             (conf_get_int(wgs->conf, CONF_resize_action) != RESIZE_DISABLED)) {
+#endif
             if ((HIWORD(lParam) & (KF_UP | KF_REPEAT)) != KF_REPEAT)
                 flip_full_screen(wgs);
             return -1;
@@ -4830,9 +5315,13 @@ static void wintw_set_title(TermWin *tw, const char *title, int codepage)
     }
     sfree(wgs->window_name);
     wgs->window_name = new_window_name;
+#ifdef FIRETTY
+    ft_title_changed(wgs);
+#else
     if (conf_get_bool(wgs->conf, CONF_win_name_always) ||
         !IsIconic(wgs->term_hwnd))
         sw_SetWindowText(wgs->term_hwnd, wgs->window_name);
+#endif
 }
 
 static void wintw_set_icon_title(TermWin *tw, const char *title, int codepage)
@@ -4845,9 +5334,13 @@ static void wintw_set_icon_title(TermWin *tw, const char *title, int codepage)
     }
     sfree(wgs->icon_name);
     wgs->icon_name = new_icon_name;
+#ifdef FIRETTY
+    ft_title_changed(wgs);
+#else
     if (!conf_get_bool(wgs->conf, CONF_win_name_always) &&
         IsIconic(wgs->term_hwnd))
         sw_SetWindowText(wgs->term_hwnd, wgs->icon_name);
+#endif
 }
 
 static void wintw_set_scrollbar(TermWin *tw, int total, int start, int page)
@@ -5399,6 +5892,7 @@ static void wintw_clip_write(
         SendMessage(wgs->term_hwnd, WM_IGNORE_CLIP, false, 0);
 }
 
+#ifndef FIRETTY
 static DWORD WINAPI clipboard_read_threadfunc(void *param)
 {
     HWND hwnd = (HWND)param;
@@ -5453,12 +5947,35 @@ static void process_clipdata(WinGuiSeat *wgs, HGLOBAL clipdata, bool unicode)
 
     sfree(clipboard_contents);
 }
+#endif
+
+#ifdef FIRETTY
+/* ft_disconnect removes callbacks with this context before any Restart
+ * or destruction. Never use Terminal here: it survives a disconnect. */
+static void paste_selection(void *ctx)
+{
+    WinGuiSeat *wgs = ctx;
+    Terminal *term = wgs->term;
+    if (!wgs->stopping && wgs->ldisc)
+        term_do_paste(term, term->last_selected_text, term->last_selected_len);
+}
+#endif
 
 static void wintw_clip_request_paste(TermWin *tw, int clipboard)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
+#ifdef FIRETTY
+    if (clipboard == LOCAL_PASTE) {
+        if (ft_active(wgs) && !wgs->stopping && wgs->ldisc)
+            queue_toplevel_callback(paste_selection, wgs);
+        return;
+    }
+#endif
     assert(clipboard == CLIP_SYSTEM);
 
+#ifdef FIRETTY
+    ft_request_paste(wgs);
+#else
     /*
      * I always thought pasting was synchronous in Windows; the
      * clipboard access functions certainly _look_ synchronous,
@@ -5480,6 +5997,7 @@ static void wintw_clip_request_paste(TermWin *tw, int clipboard)
                                   wgs->term_hwnd, 0, &in_threadid);
     if (hThread)
         CloseHandle(hThread);          /* we don't need the thread handle */
+#endif
 }
 
 /*
@@ -5526,7 +6044,11 @@ static bool flash_window_ex(WinGuiSeat *wgs, DWORD dwFlags,
     if (p_FlashWindowEx) {
         FLASHWINFO fi;
         fi.cbSize = sizeof(fi);
+#ifdef FIRETTY
+        fi.hwnd = ft_frame_hwnd();
+#else
         fi.hwnd = wgs->term_hwnd;
+#endif
         fi.dwFlags = dwFlags;
         fi.uCount = uCount;
         fi.dwTimeout = dwTimeout;
@@ -5562,7 +6084,7 @@ static void flash_window(WinGuiSeat *wgs, int mode)
             if (p_FlashWindowEx)
                 flash_window_ex(wgs, FLASHW_STOP, 0, 0);
             else
-                FlashWindow(wgs->term_hwnd, false);
+                FlashWindow(top_window(wgs), false);
         }
 
     } else if (mode == 2) {
@@ -5581,7 +6103,7 @@ static void flash_window(WinGuiSeat *wgs, int mode)
                                 0 /* system cursor blink rate */);
                 /* No need to schedule timer */
             } else {
-                FlashWindow(wgs->term_hwnd, true);
+                FlashWindow(top_window(wgs), true);
                 wgs->next_flash = schedule_timer(450, flash_window_timer, wgs);
             }
         }
@@ -5589,7 +6111,7 @@ static void flash_window(WinGuiSeat *wgs, int mode)
     } else if ((mode == 1) && (beep_ind == B_IND_FLASH)) {
         /* maintain */
         if (wgs->flashing && !p_FlashWindowEx) {
-            FlashWindow(wgs->term_hwnd, true);    /* toggle */
+            FlashWindow(top_window(wgs), true);    /* toggle */
             wgs->next_flash = schedule_timer(450, flash_window_timer, wgs);
         }
     }
@@ -5634,8 +6156,12 @@ static void wintw_bell(TermWin *tw, int mode)
                 "Unable to play sound file\n%s\nUsing default sound instead",
                 bell_wavefile->utf8path);
             otherbuf = dupprintf("%s Sound Error", appname);
+#ifdef FIRETTY
+            ft_notice(wgs, otherbuf, buf, MB_ICONEXCLAMATION);
+#else
             message_box(wgs->term_hwnd, buf, otherbuf,
                         MB_OK | MB_ICONEXCLAMATION, true, 0);
+#endif
             sfree(buf);
             sfree(otherbuf);
             conf_set_int(wgs->conf, CONF_beep, BELL_DEFAULT);
@@ -5670,12 +6196,16 @@ static void wintw_bell(TermWin *tw, int mode)
 static void wintw_set_minimised(TermWin *tw, bool minimised)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
-    if (IsIconic(wgs->term_hwnd)) {
+#ifdef FIRETTY
+    if (!ft_active(wgs))
+        return;
+#endif
+    if (IsIconic(top_window(wgs))) {
         if (!minimised)
-            ShowWindow(wgs->term_hwnd, SW_RESTORE);
+            ShowWindow(top_window(wgs), SW_RESTORE);
     } else {
         if (minimised)
-            ShowWindow(wgs->term_hwnd, SW_MINIMIZE);
+            ShowWindow(top_window(wgs), SW_MINIMIZE);
     }
 }
 
@@ -5685,13 +6215,17 @@ static void wintw_set_minimised(TermWin *tw, bool minimised)
 static void wintw_move(TermWin *tw, int x, int y)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
+#ifdef FIRETTY
+    if (!ft_active(wgs))
+        return;
+#endif
     int resize_action = conf_get_int(wgs->conf, CONF_resize_action);
     if (resize_action == RESIZE_DISABLED ||
         resize_action == RESIZE_FONT ||
-        IsZoomed(wgs->term_hwnd))
+        IsZoomed(top_window(wgs)))
         return;
 
-    SetWindowPos(wgs->term_hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    SetWindowPos(top_window(wgs), NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
 /*
@@ -5701,9 +6235,13 @@ static void wintw_move(TermWin *tw, int x, int y)
 static void wintw_set_zorder(TermWin *tw, bool top)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
+#ifdef FIRETTY
+    if (!ft_active(wgs))
+        return;
+#endif
     if (conf_get_bool(wgs->conf, CONF_alwaysontop))
         return;                        /* ignore */
-    SetWindowPos(wgs->term_hwnd, top ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
+    SetWindowPos(top_window(wgs), top ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE);
 }
 
@@ -5723,12 +6261,16 @@ static void wintw_refresh(TermWin *tw)
 static void wintw_set_maximised(TermWin *tw, bool maximised)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
-    if (IsZoomed(wgs->term_hwnd)) {
+#ifdef FIRETTY
+    if (!ft_active(wgs))
+        return;
+#endif
+    if (IsZoomed(top_window(wgs))) {
         if (!maximised)
-            ShowWindow(wgs->term_hwnd, SW_RESTORE);
+            ShowWindow(top_window(wgs), SW_RESTORE);
     } else {
         if (maximised)
-            ShowWindow(wgs->term_hwnd, SW_MAXIMIZE);
+            ShowWindow(top_window(wgs), SW_MAXIMIZE);
     }
 }
 
@@ -5737,11 +6279,15 @@ static void wintw_set_maximised(TermWin *tw, bool maximised)
  */
 static bool is_full_screen(WinGuiSeat *wgs)
 {
+#ifdef FIRETTY
+    return ft_fullscreen();
+#else
     if (!IsZoomed(wgs->term_hwnd))
         return false;
     if (GetWindowLongPtr(wgs->term_hwnd, GWL_STYLE) & WS_CAPTION)
         return false;
     return true;
+#endif
 }
 
 /* Get a MONITORINFO structure for the nearest available monitor, if the
@@ -5802,6 +6348,13 @@ static bool get_workingarea_rect(WinGuiSeat *wgs, RECT *ss)
 }
 
 
+#ifdef FIRETTY
+static void flip_full_screen(WinGuiSeat *wgs)
+{
+    if (ft_active(wgs))
+        ft_toggle_fullscreen();
+}
+#else
 /*
  * Go full-screen. This should only be called when we are already
  * maximised.
@@ -5891,6 +6444,7 @@ static void flip_full_screen(WinGuiSeat *wgs)
         ShowWindow(wgs->term_hwnd, SW_MAXIMIZE);
     }
 }
+#endif
 
 static size_t win_seat_output(Seat *seat, SeatOutputType type,
                               const void *data, size_t len)
@@ -5915,7 +6469,13 @@ static SeatPromptResult win_seat_get_userpass_input(Seat *seat, prompts_t *p)
 {
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
     SeatPromptResult spr;
+#ifdef FIRETTY
+    spr = wgs->initial_tab ?
+        cmdline_get_passwd_input(p, &wgs->cmdline_get_passwd_state, true) :
+        SPR_INCOMPLETE;
+#else
     spr = cmdline_get_passwd_input(p, &wgs->cmdline_get_passwd_state, true);
+#endif
     if (spr.kind == SPRK_INCOMPLETE)
         spr = term_get_userpass_input(wgs->term, p);
     return spr;

@@ -6,43 +6,19 @@
  * way to call back to here when one of them does something.
  */
 
-/*
- * TODO: currently this system can't cope with more than
- * MAXIMUM_WAIT_OBJECTS (= 64) handles at a time. It enforces that by
- * assertion, so we'll at least find out if that assumption is ever
- * violated.
- *
- * It should be OK for the moment. As of 2021-05-24, the only uses of
- * this system are by the ConPTY backend (just once, to watch for its
- * subprocess terminating); by Pageant (for the event that the
- * WM_COPYDATA subthread uses to signal the main thread); and by
- * named-pipe-server.c (once per named-pipe server, of which there is
- * one in Pageant and one in connection-sharing upstreams). So the
- * total number of handles has a pretty small upper bound.
- *
- * But sooner or later, I'm sure we'll find a reason why we really
- * need to watch a squillion handles at once. When that happens, I
- * can't see any alternative to setting up some kind of tree of
- * subthreads in this module, each one condensing 64 of our handles
- * into one, by doing its own WaitForMultipleObjects and setting an
- * event object to indicate that one of them did something. It'll be
- * horribly ugly.
- */
-
 #include "putty.h"
 
 struct HandleWait {
     HANDLE handle;
     handle_wait_callback_fn_t callback;
     void *callback_ctx;
+    unsigned refs;                /* registration plus outstanding snapshots */
 
     int index;                    /* sort key for tree234 */
 };
 
 struct HandleWaitListInner {
     HandleWait *hws[MAXIMUM_WAIT_OBJECTS];
-    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
-
     struct HandleWaitList hwl;
 };
 
@@ -92,6 +68,7 @@ HandleWait *add_handle_wait(HANDLE h, handle_wait_callback_fn_t callback,
     hw->handle = h;
     hw->callback = callback;
     hw->callback_ctx = callback_ctx;
+    hw->refs = 1;
 
     tree234 *t = ensure_handlewaits_tree_exists();
     hw->index = allocate_index();
@@ -101,27 +78,46 @@ HandleWait *add_handle_wait(HANDLE h, handle_wait_callback_fn_t callback,
     return hw;
 }
 
+static void release_handle_wait(HandleWait *hw)
+{
+    if (--hw->refs == 0)
+        sfree(hw);
+}
+
 void delete_handle_wait(HandleWait *hw)
 {
     tree234 *t = ensure_handlewaits_tree_exists();
     HandleWait *deleted = del234(t, hw);
     assert(deleted == hw);
-    sfree(hw);
+    hw->callback = NULL;
+    release_handle_wait(hw);
+}
+
+static void snapshot_waits(struct HandleWaitListInner *snapshot,
+                           tree234 *t, int start, int count)
+{
+    int total = count234(t);
+    assert(count <= MAXIMUM_WAIT_OBJECTS && count <= total);
+    for (int i = 0; i < count; i++) {
+        HandleWait *hw = index234(t, (start + i) % total);
+        hw->refs++;
+        snapshot->hws[i] = hw;
+        snapshot->hwl.handles[i] = hw->handle;
+    }
+    snapshot->hwl.nhandles = count;
+}
+
+static void release_snapshot(struct HandleWaitListInner *snapshot)
+{
+    for (int i = 0; i < snapshot->hwl.nhandles; i++)
+        release_handle_wait(snapshot->hws[i]);
 }
 
 HandleWaitList *get_handle_wait_list(void)
 {
     tree234 *t = ensure_handlewaits_tree_exists();
     struct HandleWaitListInner *hwli = snew(struct HandleWaitListInner);
-    size_t n = 0;
-    HandleWait *hw;
-    for (int i = 0; (hw = index234(t, i)) != NULL; i++) {
-        assert(n < MAXIMUM_WAIT_OBJECTS);
-        hwli->hws[n] = hw;
-        hwli->hwl.handles[n] = hw->handle;
-        n++;
-    }
-    hwli->hwl.nhandles = n;
+    snapshot_waits(hwli, t, 0, count234(t));
     return &hwli->hwl;
 }
 
@@ -132,12 +128,63 @@ void handle_wait_activate(HandleWaitList *hwl, int index)
     assert(0 <= index);
     assert(index < hwli->hwl.nhandles);
     HandleWait *hw = hwli->hws[index];
-    hw->callback(hw->callback_ctx);
+    if (hw->callback)
+        hw->callback(hw->callback_ctx);
 }
 
 void handle_wait_list_free(HandleWaitList *hwl)
 {
     struct HandleWaitListInner *hwli =
         container_of(hwl, struct HandleWaitListInner, hwl);
+    release_snapshot(hwli);
     sfree(hwli);
+}
+
+/*
+ * Wait for at most one handle or window input. The GUI thread owns all
+ * registrations and only calls out after the wait has returned. A callback
+ * may remove itself or other registrations, invalidating the snapshot.
+ */
+bool handle_wait_gui(DWORD timeout)
+{
+    static int cursor;
+    tree234 *t = ensure_handlewaits_tree_exists();
+    int total = count234(t), left = total;
+    int start = cursor < total ? cursor : 0;
+    const int limit = MAXIMUM_WAIT_OBJECTS - 1; /* reserve one for messages */
+
+    /*
+     * The common case uses a single wait, including INFINITE at idle.
+     * For larger sets, probe complete batches without blocking, then
+     * wait briefly on the last one and the message queue. Return to the
+     * main loop for the next sweep. Rotate past each signalled handle
+     * so a continuously ready one can't starve a later registration.
+     */
+    if (total > limit && timeout > 16)
+        timeout = 16;
+    for (;;) {
+        struct HandleWaitListInner snapshot;
+        int count = min(left, limit);
+        snapshot_waits(&snapshot, t, start, count);
+        left -= count;
+        DWORD result = left ?
+            WaitForMultipleObjects(count, snapshot.hwl.handles, false, 0) :
+            MsgWaitForMultipleObjects(count, snapshot.hwl.handles, false,
+                                      timeout, QS_ALLINPUT);
+        if (result == WAIT_FAILED) {
+            DWORD error = GetLastError();
+            release_snapshot(&snapshot);
+            SetLastError(error);
+            return false;
+        }
+        if (result - WAIT_OBJECT_0 < (DWORD)count) {
+            int index = result - WAIT_OBJECT_0;
+            cursor = (start + index + 1) % total;
+            handle_wait_activate(&snapshot.hwl, index);
+        }
+        release_snapshot(&snapshot);
+        if (!left || result != WAIT_TIMEOUT)
+            return true;
+        start = (start + count) % total;
+    }
 }

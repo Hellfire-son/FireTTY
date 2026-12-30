@@ -34,6 +34,7 @@ struct FireTree {
     Node *folders, *sessions;
 
     Key selected, top, explicit_choice;
+    char *profile;              /* source of the Conf, not the selection */
     char parent[FT_ID_SIZE];   /* creation context, independent of typing */
     wchar_t *text;
     DWORD start, end;
@@ -300,6 +301,17 @@ typedef enum LoadAction {
     LOAD_FORM, OPEN_SAVED, OPEN_FALLBACK
 } LoadAction;
 
+static void record_profile(FireTree *t, const char *name)
+{
+    sfree(t->profile);
+    t->profile = ft_is_default(name) ? NULL : dupstr(name);
+}
+
+const char *firetree_profile(FireTree *t)
+{
+    return t ? t->profile : NULL;
+}
+
 /* OPEN_SAVED always addresses the indicated row, even if a different
  * host is currently typed. OPEN_FALLBACK is PuTTY's empty-form case. */
 static void load_session(FireTree *t, const char *name, LoadAction action)
@@ -318,6 +330,7 @@ static void load_session(FireTree *t, const char *name, LoadAction action)
             dlg_beep(t->dp);
         } else {
             conf_copy_into(t->conf, saved);
+            record_profile(t, name);
             if (action != LOAD_FORM && ready) {
                 dlg_end(t->dp, 1);
             } else {
@@ -356,8 +369,10 @@ static void save_session(FireTree *t)
         dlg_error_msg(t->dp, error);
     } else {
         Node *saved = selected(t);
-        if (saved && !saved->folder)
+        if (saved && !saved->folder) {
+            record_profile(t, identity(t, saved));
             set_name(t, saved->index ? identity(t, saved) : "");
+        }
     }
     sfree(name);
 }
@@ -378,6 +393,11 @@ static void delete_node(FireTree *t, Node *node)
     const char *name = identity(t, node);
     const char *error = node->folder ?
         ft_folder_delete(name) : ft_session_delete(name);
+    if (!error && !node->folder && t->profile &&
+        ft_session_equal(name, t->profile)) {
+        sfree(t->profile);
+        t->profile = NULL;
+    }
     rebuild(t, error ? NULL : &key);
     sfree(key.name);
     if (error)
@@ -698,6 +718,7 @@ void firetree_free(FireTree *t)
     sfree(t->selected.name);
     sfree(t->top.name);
     sfree(t->explicit_choice.name);
+    sfree(t->profile);
     sfree(t->text);
     sfree(t);
 }

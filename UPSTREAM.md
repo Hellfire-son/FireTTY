@@ -2,7 +2,7 @@
 
 ## Establish both baselines
 
-FireTTY v0.1.0 uses PuTTY `refs/tags/0.85`, commit
+FireTTY v0.2.0 development uses PuTTY `refs/tags/0.85`, commit
 `a3cce3a48d4ab12e0fccb32998b9042d4f7c3ff1`. The `upstream` remote is
 [Simon Tatham's PuTTY repository](https://git.tartarus.org/simon/putty.git).
 
@@ -54,7 +54,15 @@ Private modules live in `windows/firetty/`. Hook paths start at the repository r
 | Area | FireTTY code | PuTTY hook | Review on upgrade |
 |---|---|---|---|
 | Targets | `FIRETTY_X64` and private `FIRETTY` definition | `windows/CMakeLists.txt`, `add_putty_gui` | Link private builds of `config.c` and Windows `dialog.c`, `controls.c`, `storage.c`, `jump-list.c` ahead of shared libraries. Keep `wintrust`, `crypt32` and `version` local to FireTTY. |
-| Layout | `panel.h`, `folder.rc` | `config.c`, `windows/controls.c` `winctrl_layout`, `windows/dialog.c` `expand_config_window` | Keep logical Saved Sessions list, monitor work-area cap and five buttons. Apply extra height once. |
+| Layout | `panel.h`, `folder.rc` | `config.c`, `windows/controls.c` `winctrl_layout`, `windows/dialog.c` `expand_config_window` | Keep logical Saved Sessions list, work-area caps on both axes and five buttons. Reserve 42 DLU for buttons. Grow startup and + by up to 18 × 89 DLU. |
+| Tab frame | `frame.c`, `frame.h`, `notice.rc` | `windows/window.c`, `windows/win-gui-seat.h` | Keep a permanent network HWND. Route input to the focused view and delayed work to its original owner. Check Stop, Restart and destruction separately. Compile all users of the seat layout consistently per target. |
+| Tab strip | `frame.c` | `windows/window.c` | Reserve space for + before testing overflow. Recheck the 4 logical pixel gap, native arrows, selection after resizing, hit testing and full Unicode tooltips. Restore the configured font before fitting a restored RESIZE_EITHER view. Check the initial title on a silent connection. |
+| Profile identity | `tree.c`, `dialogs.h`, `frame.c` | `windows/putty.c`, `windows/dialog.c`, `windows/window.c` | Carry the loaded display name through startup, +, @, -load and Restart. Keep it independent of the window title, folder and serialized settings. Test identical addresses and duplicates. |
+| Connection state | `frame.c` | `windows/window.c`, `ssh/mainchan.c`, `otherbackends/{raw,telnet,supdup,rlogin}.c` | Preserve the Seat session-start notification at connection success, after the Rlogin startup prompt or at SSH main channel confirmation. Check serial initialization separately. Ignore events for an old ID or generation. |
+| Close confirmation | `close.c`, `notice.rc`, `frame.c` | `windows/CMakeLists.txt` | Keep the compact modeless dialog separate from detailed notices. Recheck the target generation or the full set before closing, retain backend warnings and default to Cancel. |
+| Modeless dialogs | `dialogs.c`, `dialogs.h` | `windows/dialog.c` | Dispatch from the outer loop. Check generation before completing prompts. Preserve host trust decisions, log file warnings and independent Event Logs. |
+| Prompt cancellation | `ft_cancel_prompt` | `putty.h`, `ssh/login1.c`, `ssh/transport2.c` | Rebuild every consumer of `SeatPromptResult`. Withdraw an outstanding answer when its caller goes away, including a proxy transport. Keep all protocol and trust decisions upstream. |
+| Shared lifetime fixes | `windows/test/test_event_lifetime.c` | `timing.c`, `callback.c`, `windows/handle-wait.c`, `windows/platform.h`, `windows/handle-io.c`, `windows/serial.c`, `terminal/terminal.c` | Expire actual timer records, allow requeue, hold wait snapshots, release completed I/O and partial serial opens, and free the last selection on terminal destruction. Keep these shared objects free of private layout assumptions. |
 | Lifetime | `tree.c` `firetree_attach`, `firetree_detach`, `firetree_message` | `windows/dialog.c` `do_config` and `do_reconfig`, `windows/platform.h` `winctrl_set_focus` | Distinguish both tree HWNDs. Rebuild mappings after panel switches. Keep Change Settings flat. |
 | Storage | `store.c` `ft_session_load_checked`, `ft_session_save` | `settings.c`, `windows/storage.c`, `windows/utils/escape_registry_key.c` | Recheck escaping, code pages, case, Default aliases and partial writes. Keep GUID folders and escaped bindings in `HKCU\Software\FireTTY\Tree\v1`. Unknown schemas stay read-only. |
 | CLI | `firetty_cleanup_option`, `firetty_special_session` | `windows/putty.c`, `cmdline.c` `cmdline_process_param`, `windows/window.c` | Verify operand counts with `need_save = -1`, GUI options, `&R`, `@` and file mappings before loading defaults. |
@@ -106,7 +114,7 @@ separately. Never exercise real cleanup. Check Open before entering a backend.
 
 | Decisions | Required checks |
 |---|---|
-| D01, D02, D09, D10 | `firetty.exe`, About, keyboard and focus. Compare all panels. At 4K/150% expect 679 × 847 visible pixels. Check Full HD at 100–200% and retain other upstream architectures. |
+| D01, D02, D09, D10 | `firetty.exe`, About, keyboard and focus. Compare all panels. At 4K/150% expect 720 × 900 visible pixels and a 338 × 366 tree. Check Full HD at 100–200% and retain other upstream architectures. |
 | D03–D06, D13–D18 | Test 24 profiles, five levels, refused sixth, empty-only deletion, global overwrite, Save As, no rename or folder moves. Verify the four menu items, label hit testing, Root, Move here, draft preservation, scroll across panels and expansion across restarts. |
 | D07, D08 | Cross-test shared `Sessions`, `SshHostKeys` and `SshHostCAs` under `HKCU\Software\SimonTatham\PuTTY`. Test external recreation, stale windows, denied writes and damaged metadata. Move changes one binding. No import. |
 | D11, D12, D19 | Obtain owner approval for artwork and each stage. Compare `LICENCE` and generated credits. Review the patch, new files, tests and rollback before owner acceptance. |
@@ -121,6 +129,13 @@ Build and run the ten standalone tests, `test/cryptsuite.py` with
 `PUTTY_TESTCRYPT` pointing to the matching `testcrypt.exe`,
 `test_unicode_norm` and `bidi_test` on both builds. Record test data, counts,
 skips and changes since 0.85.
+
+On Windows x64, also build and run `test_event_lifetime`. Use isolated
+loopback sessions to check three independent streams plus a second window
+before, during and after a 30-second + dialog. Close the first tab during
+output. Exercise delayed system and local paste across Restart, background
+prompts, 14 tabs in one row, all three exit policies, and 100 lifecycle
+iterations under ASan. Verify that PuTTY and PuTTYtel retain a single view.
 
 **Rollback.** Close the candidate and run the previous verified EXE.
 Keep the shared sessions, trust data and FireTTY metadata intact. Before any

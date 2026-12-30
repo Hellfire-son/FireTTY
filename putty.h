@@ -848,6 +848,13 @@ struct SeatPromptResult {
     SeatPromptResultKind kind;
 
     /*
+     * Only for SPRK_INCOMPLETE. An asynchronous question may let the
+     * caller withdraw its callback before freeing the callback context.
+     * The argument is the original context passed to the Seat.
+     */
+    void (*cancel)(void *ctx);
+
+    /*
      * In the case of SPRK_SW_ABORT, the frontend provides an error
      * message to present to the user. But dynamically allocating it
      * up front would mean having to make sure it got freed at any
@@ -872,8 +879,18 @@ static inline SeatPromptResult make_spr_simple(SeatPromptResultKind kind)
 {
     SeatPromptResult spr;
     spr.kind = kind;
+    spr.cancel = NULL;
     spr.errdata_lit = NULL;
     return spr;
+}
+
+static inline void spr_cancel_pending(SeatPromptResult *spr, void *ctx)
+{
+    if (spr->kind == SPRK_INCOMPLETE && spr->cancel) {
+        void (*cancel)(void *) = spr->cancel;
+        spr->cancel = NULL;
+        cancel(ctx);
+    }
 }
 
 /* Most common constructor function for SPRK_SW_ABORT errors */

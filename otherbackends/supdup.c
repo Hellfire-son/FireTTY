@@ -573,6 +573,7 @@ static void supdup_log(Plug *plug, Socket *s, PlugLogType type, SockAddr *addr,
 
         /* No local authentication phase in this protocol */
         seat_set_trust_status(supdup->seat, false);
+        seat_notify_session_started(supdup->seat);
     }
 }
 
